@@ -69,40 +69,6 @@
               </button>
             </div>
           </div>
-          <div class="header-select-group">
-            <button
-              class="header-icon-button"
-              type="button"
-              @mousedown.stop
-              @click.stop="toggleModelSelect"
-              aria-label="Select model"
-              title="Select model"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M4 7h10m4 0h2m-6-3v6M4 17h2m4 0h10m-12-3v6"></path>
-              </svg>
-            </button>
-            <div
-              v-if="showModelSelect"
-              class="header-menu"
-              role="listbox"
-              aria-label="Select model"
-              @mousedown.stop
-            >
-              <button
-                v-for="model in modelOptions"
-                :key="model"
-                class="header-menu-item"
-                type="button"
-                role="option"
-                :aria-selected="model === selectedModel"
-                :data-active="model === selectedModel"
-                @click.stop="selectModel(model)"
-              >
-                {{ model }}
-              </button>
-            </div>
-          </div>
         </div>
         <div class="header-actions">
           <button
@@ -942,7 +908,6 @@ export default defineComponent({
       const result = await chat.value.sendMessage({
         skipUserPush: !!editingMessageId.value,
         overrideText: text,
-        model: selectedModel.value,
         history: buildHistoryPayload(historySource, { excludeMessageId: editingMessageId.value }),
         ...chatModeRequestOptions(chatMode.value)
       });
@@ -1057,7 +1022,6 @@ export default defineComponent({
       const result = await chat.value.sendMessage({
         skipUserPush: true,
         overrideText: userMsg.text,
-        model: selectedModel.value,
         history: buildHistoryPayload(historySource),
         ...chatModeRequestOptions(chatMode.value)
       });

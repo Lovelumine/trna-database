@@ -4,8 +4,13 @@ flask-migrate==4.1.0
 python-dotenv==1.0.1
 biopython==1.85
 pandas==2.2.2
+# pandas 2.2.2 is built against the NumPy 1.x ABI. NumPy 2.x makes
+# `import pandas` fail with "numpy.core.multiarray failed to import",
+# which kills every Gunicorn worker, so the backend stays on NumPy 1.x.
+numpy==1.26.4
 requests==2.32.2
 pymysql==1.1.2
+cryptography==50.0.2
 Pillow==11.2.1
 minio==7.2.20
 gunicorn==23.0.0

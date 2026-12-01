@@ -493,7 +493,6 @@ export default defineComponent({
       const result = await sendChatMessage({
         skipUserPush: !!editingMessageId.value,
         overrideText: text,
-        model: getSelectedModel(),
         history: buildHistoryPayload(historySource),
         ...chatModeRequestOptions(chatMode.value)
       });
@@ -595,7 +594,7 @@ export default defineComponent({
           headers: {
             'Content-Type': 'application/json'
           },
-          body: JSON.stringify({ messages: payloadMessages, model: getSelectedModel() })
+          body: JSON.stringify({ messages: payloadMessages })
         });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const data = await resp.json();
@@ -754,7 +753,6 @@ export default defineComponent({
       await sendChatMessage({
         skipUserPush: true,
         overrideText: userMsg.text,
-        model: getSelectedModel(),
         history: buildHistoryPayload(historySource),
         ...chatModeRequestOptions(chatMode.value)
       });

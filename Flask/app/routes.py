@@ -25,7 +25,7 @@ import math
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 from sqlalchemy import text, bindparam, Integer, or_
 import re
@@ -323,8 +323,66 @@ def _get_llm_runtime(requested_model: str = "", requested_provider: str = "") ->
         "ollama_models": list(ollama_models),
         "deepseek_models": list(deepseek_models),
         "xiaomi_models": list(xiaomi_models),
+        # Models the resolved provider may serve. Visitor-facing chat rotates
+        # over this list instead of accepting a client-supplied model.
+        "provider_models": list(provider_models),
     }
     return runtime
+
+
+# ---------------------------------------------------------------------------
+# Visitor-facing model rotation
+#
+# The web UI no longer exposes a model picker, so the backend owns model
+# choice: every visitor chat request advances a per-provider round-robin
+# cursor over the provider's configured model list (AppSetting
+# ``llm_<provider>_models_json``). Helper calls that build their own runtime
+# (conversation router, retrieval judge, PMID extractors, title generation)
+# keep using the configured active model and are not rotated; the final
+# critic deliberately copies the answer runtime, so it reviews with the same
+# model that produced the answer.
+# ---------------------------------------------------------------------------
+_MODEL_ROTATION_LOCK = threading.Lock()
+_MODEL_ROTATION_CURSOR: dict[str, int] = {}
+
+
+def _apply_model_rotation(runtime: dict) -> dict:
+    """Point ``runtime`` at the next model of the active provider.
+
+    Runtimes without a ``provider_models`` list (unit tests, internal
+    helpers, single-model providers) are returned unchanged.
+    """
+    if not isinstance(runtime, dict):
+        return runtime
+    provider = str(runtime.get("provider") or "").strip().lower()
+    candidates = [
+        str(item).strip()
+        for item in (runtime.get("provider_models") or [])
+        if str(item).strip()
+    ]
+    if not provider or len(candidates) < 2:
+        return runtime
+    with _MODEL_ROTATION_LOCK:
+        index = _MODEL_ROTATION_CURSOR.get(provider, 0) % len(candidates)
+        _MODEL_ROTATION_CURSOR[provider] = index + 1
+    runtime["model"] = candidates[index]
+    runtime["model_rotation"] = {
+        "provider": provider,
+        "index": index,
+        "count": len(candidates),
+    }
+    try:
+        current_app.logger.info(
+            "Model rotation picked %s (%s %d/%d)",
+            candidates[index],
+            provider,
+            index + 1,
+            len(candidates),
+        )
+    except Exception:
+        pass
+    return runtime
+
 
 def _get_tool_router_config():
     enable = bool(current_app.config.get("TOOL_ROUTER_ENABLE", True))
@@ -8310,8 +8368,10 @@ def chat_title():
     if not summary_input:
         return jsonify({"title": "New chat"}), 200
 
-    runtime = _get_llm_runtime(payload.get("model"))
-    model = _select_chat_model(payload.get("model"), str(runtime.get("model") or ""))
+    # Title generation is an internal helper call: always the active model,
+    # never a client-supplied one.
+    runtime = _get_llm_runtime()
+    model = str(runtime.get("model") or "")
     user_text = " ".join(user_parts).strip()
     sample = user_text if user_text else summary_input
     cjk_count = len(re.findall(r"[\u4e00-\u9fff]", sample))
@@ -8355,6 +8415,134 @@ def chat_title():
     return jsonify({"title": title}), 200
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# 当前页面感知（Current-page awareness）
+#
+# 前端随每次提问上报用户正在浏览的路由（``page_context``）。这属于客户端上报
+# 的数据：必须做清洗与截断，只能用于给助手提供「用户在看什么」的情境信息，
+# 永远不能当成可引用的文献/数据库证据（访客可以伪造它）。详情页会顺带从数据库
+# 取出该条记录的字段，让助手真正能介绍页面内容。
+# ─────────────────────────────────────────────────────────────────────────────
+_PAGE_CONTEXT_MAX_CHARS = 4000
+_PAGE_CONTEXT_QUERY_KEYS = 12
+_PAGE_CONTEXT_RECORD_FIELDS = 18
+_PAGE_CONTEXT_SKIP_FIELDS = {"js_origin_tRNA", "js_sup_tRNA", "pairwise_score", "Alignment"}
+
+_PAGE_CONTEXT_ROUTES = {
+    "/": "首页 Home：ENSURE 数据库入口，包含各模块导航与数据库概览。",
+    "/codingvariationdisease": "列表页 Mutation-induced Disease：疾病与癌症相关的编码变异（missense / nonsense / frameshift）。",
+    "/naturalsuptrna": "列表页 Natural sup-tRNA：实验验证的天然 suppressor tRNA。",
+    "/trnatherapeutics": "列表页 Engineered sup-tRNA：工程化 suppressor tRNA 与治疗策略条目。",
+    "/trnaelements": "列表页 tRNA Elements：tRNA modification/function、aaRS recognition、EF-Tu recognition 等功能元件。",
+    "/blast": "工具页 Blast Search：按序列比对检索 tRNA。",
+    "/download": "数据下载页 Download：导出单表或整站数据集。",
+    "/aiyingying": "AI Assistant 对话页（荧荧助手）。",
+    "/about": "About 页面：项目与团队信息。",
+    "/audio": "Audio 页面：音视频/教学资源。",
+    "/display": "结构展示页 Display：查看某条 tRNA 的二维/三维结构。",
+}
+
+
+def _clean_page_text(value, limit: int = 200) -> str:
+    """清洗客户端上报的文本：去控制字符、压平换行、限长。"""
+    raw = str(value if value is not None else "")
+    raw = re.sub(r"[\x00-\x1f\x7f]+", " ", raw)
+    return raw.strip()[:limit]
+
+
+def _page_context_route_note(path: str) -> str:
+    lowered = (path or "").strip().rstrip("/").lower() or "/"
+    if lowered.startswith("/expanded/"):
+        return (
+            "条目详情页 Expanded：某一条 ENSURE 记录的完整信息，"
+            "含序列、二级结构、结构可视化、逐位置对齐（Alignment）与参考文献。"
+        )
+    if lowered.startswith("/help"):
+        return "帮助文档页 Help：使用说明、API 参考与站点地图。"
+    for prefix, note in _PAGE_CONTEXT_ROUTES.items():
+        if lowered == prefix or (prefix != "/" and lowered.startswith(prefix + "/")):
+            return note
+    return ""
+
+
+def _page_context_record_lines(path: str) -> list:
+    """详情页（/expanded/<key>）从数据库取出该条记录的关键字段。"""
+    match = re.match(r"^/expanded/([^/?#]+)", path or "", flags=re.IGNORECASE)
+    if not match:
+        return []
+    key = _clean_page_text(unquote(match.group(1)), 64)
+    if not key:
+        return []
+    try:
+        result = _query_table_rows(
+            {
+                "table": "Engineered_sup_tRNA",
+                "search_column": "ENSURE_ID",
+                "search_text": key,
+                "page": 1,
+                "page_size": 1,
+            }
+        )
+    except Exception:
+        return []
+    rows = result.get("rows") if isinstance(result, dict) else None
+    if not rows:
+        return []
+    row = rows[0] or {}
+    lines = [f"- 该页面记录的数据库字段（表 Engineered_sup_tRNA，ENSURE_ID={key}）："]
+    used = 0
+    for field, value in row.items():
+        if value is None or str(value).strip() == "":
+            continue
+        if field in _PAGE_CONTEXT_SKIP_FIELDS:
+            continue
+        text_value = _clean_page_text(value, 240)
+        if not text_value:
+            continue
+        lines.append(f"  - {field}: {text_value}")
+        used += 1
+        if used >= _PAGE_CONTEXT_RECORD_FIELDS:
+            break
+    return lines
+
+
+def _build_page_context_block(page_context) -> str:
+    """把前端上报的当前页面整理成一段系统提示（不可作为证据引用）。"""
+    if not isinstance(page_context, dict):
+        return ""
+    path = _clean_page_text(page_context.get("path"), 200)
+    title = _clean_page_text(page_context.get("title"), 200)
+    if not path and not title:
+        return ""
+
+    lines = ["## 用户当前浏览的页面（由网页前端上报，仅作情境信息，不是可引用证据）"]
+    if title:
+        lines.append(f"- 浏览器标题: {title}")
+    if path:
+        lines.append(f"- 路由路径: {path}")
+    note = _page_context_route_note(path)
+    if note:
+        lines.append(f"- 页面类型: {note}")
+
+    query = page_context.get("query")
+    if isinstance(query, dict):
+        pairs = []
+        for key, value in list(query.items())[:_PAGE_CONTEXT_QUERY_KEYS]:
+            key_text = _clean_page_text(key, 40)
+            value_text = _clean_page_text(value, 120)
+            if key_text and value_text:
+                pairs.append(f"{key_text}={value_text}")
+        if pairs:
+            lines.append("- URL 查询参数: " + "; ".join(pairs))
+
+    lines.extend(_page_context_record_lines(path))
+    lines.append(
+        "当用户询问「这个页面 / 当前页面 / 这一页」时，请结合上述信息介绍该页面及其内容；"
+        "这些信息来自前端上报，不能作为文献或数据库证据引用（不要为它生成 [S] 引用）。"
+    )
+    return "\n".join(lines)[:_PAGE_CONTEXT_MAX_CHARS]
+
+
 @bp.route("/chat/api/chat_message/<chat_id>", methods=["POST"])
 def chat_message(chat_id):
     visitor_id, _ = _chat_visitor_id(create=False)
@@ -8370,9 +8558,16 @@ def chat_message(chat_id):
         return jsonify({"error": "message is too long"}), 413
     stream_requested = bool(payload.get("stream", True))
 
-    runtime = _apply_deepseek_thinking(_get_llm_runtime(payload.get("model")), payload)
-    model = _select_chat_model(payload.get("model"), str(runtime.get("model") or ""))
+    # Visitor-facing chat has no model picker: the backend resolves the active
+    # provider and rotates through its configured models. A client-supplied
+    # model is deliberately ignored so nobody can pin the provider either.
+    runtime = _apply_model_rotation(_apply_deepseek_thinking(_get_llm_runtime(), payload))
+    model = str(runtime.get("model") or "")
     system_prompt = str(runtime.get("system_prompt") or "")
+    # 让助手知道访客正在浏览哪个页面（详情页还会带上该记录的字段）
+    page_context_block = _build_page_context_block(payload.get("page_context"))
+    if page_context_block:
+        system_prompt = f"{system_prompt}\n\n{page_context_block}"
     max_messages = int(runtime.get("max_messages") or 20)
     lang_detect = bool(current_app.config.get("LANG_DETECT_ENABLE", True))
     intent_router = bool(current_app.config.get("INTENT_ROUTER_ENABLE", True))

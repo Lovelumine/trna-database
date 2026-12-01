@@ -1,5 +1,5 @@
 <template>
-    <div class="alignment-wrappers" :class="{ 'alignment-dark': isDark }">
+    <div class="alignment-wrappers" :class="{ 'alignment-dark': isDark }" ref="wrapperRef">
       <table
         v-for="(chunk, index) in chunks"
         :key="index"
@@ -34,7 +34,7 @@
   </template>
   
   <script lang="ts" setup>
-  import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+  import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
   
   interface AlignmentItem {
     id: string;
@@ -57,6 +57,59 @@
     isDark.value = explicit === 'dark' || (!explicit && root.classList.contains('dark')) || (!explicit && media.matches);
   };
 
+  // 列数自适应：chunkSize 是「每块最大列数」，实际列数按容器宽度收窄，
+  // 保证每一块都完整落在可视宽度内，不会被右侧裁掉。
+  const maxChunkSize = props.chunkSize || 20;
+  const columnsPerChunk = ref(Math.min(maxChunkSize, 12));
+  const wrapperRef = ref<HTMLElement | null>(null);
+  let perColumnWidth = 0;
+  let labelColumnWidth = 0;
+  let resizeObserver: ResizeObserver | null = null;
+  let resizeTimer: number | null = null;
+
+  const measureColumns = (): boolean => {
+    const wrapper = wrapperRef.value;
+    if (!wrapper) return false;
+    // 取所有分块中的最大值：个别分块可能因标签更长而更宽，必须按最宽的一块来算，
+    // 否则收窄后仍会有分块溢出被裁。
+    let widestPerColumn = 0;
+    let widestLabel = 0;
+    wrapper.querySelectorAll('table').forEach((table) => {
+      const firstRow = table.rows?.[0];
+      if (!firstRow || firstRow.cells.length < 2) return;
+      const labelWidth = firstRow.cells[0].getBoundingClientRect().width;
+      const dataColumns = firstRow.cells.length - 1;
+      const perColumn = (table.getBoundingClientRect().width - labelWidth) / dataColumns;
+      if (perColumn > widestPerColumn) widestPerColumn = perColumn;
+      if (labelWidth > widestLabel) widestLabel = labelWidth;
+    });
+    if (widestPerColumn <= 0) return false;
+    perColumnWidth = widestPerColumn;
+    labelColumnWidth = widestLabel;
+    return true;
+  };
+
+  const fitColumnsToWidth = () => {
+    const wrapper = wrapperRef.value;
+    if (!wrapper) return;
+    if (!perColumnWidth && !measureColumns()) return;
+    // 预留 16px，避免横向滚动条出现/消失导致 clientWidth 抖动而反复重算
+    const available = wrapper.clientWidth - labelColumnWidth - 16;
+    if (available <= 0) return;
+    // +0.5px 余量，抵消亚像素舍入
+    const fit = Math.max(6, Math.floor(available / (perColumnWidth + 0.5)));
+    const next = Math.min(maxChunkSize, fit);
+    if (next !== columnsPerChunk.value) columnsPerChunk.value = next;
+  };
+
+  const scheduleFit = () => {
+    if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => {
+      resizeTimer = null;
+      fitColumnsToWidth();
+    }, 120);
+  };
+
   onMounted(() => {
     syncTheme();
     themeObserver = new MutationObserver(syncTheme);
@@ -66,6 +119,13 @@
     } else if ('addListener' in media) {
       media.addListener(syncTheme);
     }
+    void nextTick(() => {
+      fitColumnsToWidth();
+      if (wrapperRef.value && typeof ResizeObserver !== 'undefined') {
+        resizeObserver = new ResizeObserver(scheduleFit);
+        resizeObserver.observe(wrapperRef.value);
+      }
+    });
   });
 
   onBeforeUnmount(() => {
@@ -76,11 +136,25 @@
     } else if ('removeListener' in media) {
       media.removeListener(syncTheme);
     }
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    if (resizeTimer !== null) {
+      window.clearTimeout(resizeTimer);
+      resizeTimer = null;
+    }
   });
 
-  // 默认每块显示 20 列，可通过 chunkSize 调整
-  const size = props.chunkSize || 20;
+  // 切换记录时列标签可能变化（如 17a/20a 这类三字符标签），需要重新测量
+  watch(
+    () => props.alignmentData,
+    () => {
+      perColumnWidth = 0;
+      void nextTick(() => fitColumnsToWidth());
+    }
+  );
+
   const chunks = computed(() => {
+    const size = Math.max(1, columnsPerChunk.value);
     const result: AlignmentItem[][] = [];
     for (let i = 0; i < props.alignmentData.length; i += size) {
       result.push(props.alignmentData.slice(i, i + size));
@@ -127,11 +201,19 @@
 .alignment-table th,
 .alignment-table td {
   border: 1px solid var(--alignment-border);
-  padding: 2px 4px;
+  padding: 2px 3px;
   text-align: center;
   white-space: nowrap;
   font-size: 12px;
   color: var(--alignment-text);
+}
+/* 固定列宽：否则 table-layout:fixed + width:auto 会让「含三字符标签（17a/V27）
+   的分块」比其它分块更宽，导致某些块仍然超出容器被裁掉。 */
+.alignment-table th.label-cell {
+  width: 74px;
+}
+.alignment-table td {
+  width: 29px;
 }
 .alignment-table td {
   background: var(--alignment-cell-bg);

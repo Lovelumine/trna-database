@@ -4,6 +4,7 @@ from dotenv import load_dotenv
 from flask_sqlalchemy import SQLAlchemy
 from flask_migrate import Migrate
 import os
+import logging
 
 db = SQLAlchemy()
 migrate = Migrate()
@@ -15,6 +16,10 @@ def create_app() -> Flask:
     app = Flask(__name__)
     app.config.from_object("config.Config")
     app.config.update(JSON_AS_ASCII=False)
+
+    # Flask 的 logger 默认继承 root 的 WARNING 级别，会吞掉应用自己的 INFO
+    # 日志（例如访客问答的模型轮换记录）。这里显式放开到 INFO。
+    app.logger.setLevel(logging.INFO)
 
     # 初始化 DB/Migrate
     db.init_app(app)

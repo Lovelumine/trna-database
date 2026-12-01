@@ -67,10 +67,37 @@ type SendOptions = {
   history?: ChatHistoryMessage[];
   deepReview?: boolean;
   thinkingEnabled?: boolean;
+  pageContext?: Record<string, any>;
 };
 
 const sessions = new Map<string, ChatSession>();
 const apiBaseURL = import.meta.env.VITE_CHAT_API_BASE || '/chat/api';
+
+// 上报"用户当前在浏览哪个页面"，让助手能回答"介绍这个页面"这类问题。
+// 只包含路由/标题/查询参数，不含任何本地状态或敏感信息。
+const buildPageContext = (): Record<string, any> => {
+  if (typeof window === 'undefined') return {};
+  const ctx: Record<string, any> = {
+    path: window.location.pathname,
+    title: document.title
+  };
+  const search = window.location.search;
+  if (search && search.length > 1) {
+    const query: Record<string, string> = {};
+    let count = 0;
+    new URLSearchParams(search).forEach((value, key) => {
+      if (count >= 12) return;
+      const cleanKey = String(key).slice(0, 40);
+      const cleanValue = String(value).slice(0, 200);
+      if (cleanKey && cleanValue) {
+        query[cleanKey] = cleanValue;
+        count += 1;
+      }
+    });
+    if (Object.keys(query).length) ctx.query = query;
+  }
+  return ctx;
+};
 
 const debugChatLog = (...args: unknown[]) => {
   // @ts-ignore
@@ -326,6 +353,10 @@ export function useChat(apiKey: string, options: UseChatOptions = {}) {
       }
       if (typeof options.thinkingEnabled === 'boolean') {
         payload.thinking_enabled = options.thinkingEnabled;
+      }
+      const pageContext = options.pageContext ?? buildPageContext();
+      if (pageContext && Object.keys(pageContext).length) {
+        payload.page_context = pageContext;
       }
 
       const postMessage = async () => {

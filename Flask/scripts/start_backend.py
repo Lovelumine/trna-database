@@ -21,7 +21,10 @@ def is_windows() -> bool:
 
 
 def current_python_path() -> Path:
-    return Path(sys.executable).resolve()
+    # Do NOT resolve symlinks here: a virtualenv's ``bin/python`` is a symlink
+    # to the base interpreter, and resolving it would silently drop the venv
+    # (and its site-packages) when we re-exec Python below.
+    return Path(sys.executable)
 
 
 def run(cmd: list[str], cwd: Path | None = None):
