@@ -1,0 +1,47 @@
+[Unit]
+Description=ENSURE CPU embedding service
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=__FLASK_DIR__
+Environment=PATH=__EMBEDDING_VENV__/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PYTHONUNBUFFERED=1
+Environment=CUDA_VISIBLE_DEVICES=
+Environment=HF_HUB_OFFLINE=1
+Environment=TRANSFORMERS_OFFLINE=1
+Environment=EMBEDDING_MODEL=jinaai/jina-embeddings-v2-base-zh
+Environment=EMBEDDING_DATA_DIR=__EMBEDDING_HOME__
+Environment=EMBEDDING_CACHE_DIR=__EMBEDDING_HOME__/cache
+Environment=EMBEDDING_PRELOAD=1
+Environment=EMBEDDING_ALLOW_DOWNLOAD=0
+Environment=EMBEDDING_THREADS=8
+Environment=EMBEDDING_INTERNAL_BATCH_SIZE=16
+Environment=OMP_NUM_THREADS=8
+Environment=OPENBLAS_NUM_THREADS=8
+Environment=MKL_NUM_THREADS=8
+ExecStart=__EMBEDDING_VENV__/bin/gunicorn --workers 1 --threads 2 --worker-class gthread --timeout 600 --graceful-timeout 30 --bind 127.0.0.1:11435 --access-logfile - --error-logfile - services.embedding_service:app
+ExecStartPost=/usr/bin/curl --fail --silent --show-error --retry 120 --retry-delay 1 --retry-connrefused --max-time 5 http://127.0.0.1:11435/health
+Restart=always
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStartSec=180
+TimeoutStopSec=30
+CPUQuota=800%
+CPUWeight=20
+MemoryHigh=3G
+MemoryMax=4G
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=default.target

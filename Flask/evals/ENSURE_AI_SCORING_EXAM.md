@@ -59,7 +59,25 @@ Browser
 169k 量级的 `trna_records` 全量稠密嵌入，该表继续使用精确 SQL/全文检索。
 这是成本、延迟和可解释性之间的有意取舍。
 
-### 2.2 降级状态
+### 2.2 CPU Embedding 服务
+
+语义检索不依赖 Ollama，也不占用 GPU。独立用户服务
+`ensure-embedding.service` 使用 FastEmbed + ONNX Runtime，在
+`127.0.0.1:11435` 提供内部 `/health`、`/model` 和 `/embed` 接口：
+
+- 模型：`jinaai/jina-embeddings-v2-base-zh`。
+- 向量：768 维，支持中英混合文本和长文档。
+- 执行：`CPUExecutionProvider`，不设置 CUDA，也不读取 GPU。
+- 资源：最多 8 个 CPU、4 GB 内存，进程 nice 值为 10。
+- 网络：只监听回环地址；后端客户端禁用系统 HTTP 代理。
+- 构建：后端按批请求向量，先把索引写入临时文件，再用原子替换发布；
+  构建失败不会破坏上一版可用索引。
+
+模型和 Python 环境位于
+`${XDG_DATA_HOME:-$HOME/.local/share}/ensure-embedding`，与 Flask 后端
+依赖隔离。安装与健康检查命令见 `deploy/systemd/README.md`。
+
+### 2.3 降级状态
 
 以下状态会写入请求 trace，并通过 SSE `retrieval_status` 事件向页面显示：
 

@@ -36,6 +36,33 @@ PMID, DOI, URL, and excerpt. Assistant answers cite those records inline as
 `[S1]`; clients can use the matching source URL for exact table, ENSURE,
 PubMed, or DOI navigation.
 
+#### AI Retrieval Architecture
+
+The ENSURE AI backend uses a retrieval-augmented answer workflow rather than a
+single free-form model prompt:
+
+1. The question router classifies the request as clarification, conversation
+   history transformation, direct answer, or knowledge retrieval.
+2. The retrieval stage runs deterministic tools and evidence channels for
+   exact counts, stable ENSURE IDs, structured SQL table filters, MySQL
+   full-text search, paper metadata, public documentation, and species data.
+3. Hybrid semantic retrieval supplements those channels. Public docs and
+   curated table rows are embedded with a 768-dimensional Chinese-English
+   model, then combined with lexical overlap and reciprocal-rank fusion.
+4. A tool planner emits only allowlisted tool parameters. Server-side
+   contracts validate every call before execution, and a tool budget prevents
+   loops or arbitrary SQL.
+5. An evidence gate and retrieval judge decide whether the accumulated
+   evidence is sufficient. At most one safe follow-up retrieval plan is
+   allowed; deep research mode can additionally run a final-answer critic.
+6. The final synthesis must use the retrieved evidence, preserve valid
+   `[S#]` citations, pass identifier and internal-markup checks, and stream the
+   answer plus structured evidence to the browser.
+
+When semantic retrieval is unavailable, the API returns an explicit
+`retrieval_status` and continues with the deterministic SQL, full-text,
+document, and metadata channels instead of pretending that no evidence exists.
+
 #### Tables & Data
 - `GET /table_info?table=Engineered_sup_tRNA`
 - `POST /table_rows`

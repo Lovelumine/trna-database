@@ -141,6 +141,106 @@ def test_embedding_missing_index_returns_explicit_degraded_status(app_ctx: Flask
     assert status["degraded"] is True
 
 
+def test_embedding_client_uses_loopback_contract_without_environment_proxy(
+    app_ctx: Flask,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    captured = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "model": "jinaai/jina-embeddings-v2-base-zh",
+                "dimensions": 3,
+                "embeddings": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            }
+
+    def fake_post(url, **kwargs):
+        captured["url"] = url
+        captured.update(kwargs)
+        return FakeResponse()
+
+    monkeypatch.setattr(routes.requests, "post", fake_post)
+    vectors = routes._service_embed_many(
+        "http://127.0.0.1:11435/",
+        "jinaai/jina-embeddings-v2-base-zh",
+        ["alpha", "beta"],
+        12,
+        input_type="passage",
+    )
+
+    assert vectors == [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    assert captured["url"] == "http://127.0.0.1:11435/embed"
+    assert captured["json"]["input_type"] == "passage"
+    assert captured["proxies"] == {"http": None, "https": None}
+    assert captured["timeout"] == (5.0, 12)
+
+
+def test_embedding_index_build_batches_sources_and_writes_metadata(
+    app_ctx: Flask,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    index_path = tmp_path / "embeddings.jsonl"
+    app_ctx.config.update(
+        EMBEDDING_MODEL="jinaai/jina-embeddings-v2-base-zh",
+        EMBEDDING_INDEX_PATH=str(index_path),
+        EMBEDDING_MAX_ROWS=4,
+        EMBEDDING_PER_TABLE=1,
+        EMBEDDING_BATCH_SIZE=2,
+        EMBEDDING_INDEX_VERSION="test-1",
+    )
+    monkeypatch.setattr(
+        routes,
+        "_iter_doc_chunks",
+        lambda *args: [
+            {"source": "public/docs/a.md", "text": "ENSURE alpha"},
+            {"source": "public/docs/b.md", "text": "suppressor tRNA beta"},
+            {"source": "public/docs/c.md", "text": "engineered tRNA gamma"},
+        ],
+    )
+    monkeypatch.setattr(
+        routes,
+        "db",
+        SimpleNamespace(
+            engine=SimpleNamespace(
+                connect=lambda: (_ for _ in ()).throw(RuntimeError("db unavailable"))
+            )
+        ),
+    )
+    batches = []
+
+    def fake_embed_many(service_url, model, texts, timeout, input_type="passage"):
+        batches.append(list(texts))
+        assert service_url == "http://127.0.0.1:11435"
+        assert model == "jinaai/jina-embeddings-v2-base-zh"
+        assert input_type == "passage"
+        return [[1.0, 0.0], [0.0, 1.0]][: len(texts)]
+
+    monkeypatch.setattr(routes, "_service_embed_many", fake_embed_many)
+    routes._EMBED_INDEX[:] = []
+    routes._EMBED_INDEX_MTIME = 0.0
+    routes._EMBED_INDEX_META = {}
+
+    items = routes._build_embedding_index(
+        "http://127.0.0.1:11435",
+        "jinaai/jina-embeddings-v2-base-zh",
+        12,
+    )
+
+    assert len(items) == 3
+    assert [len(batch) for batch in batches] == [2, 1]
+    assert index_path.exists()
+    metadata = json.loads(index_path.read_text(encoding="utf-8").splitlines()[0])
+    assert metadata["entry_count"] == 3
+    assert metadata["dimensions"] == 2
+    assert metadata["index_version"] == "test-1"
+    assert metadata["failed_embeddings"] == 1
+
+
 def test_context_budget_blocks_extra_model_calls(app_ctx: Flask):
     ai_runtime.begin_model_budget(1)
     try:

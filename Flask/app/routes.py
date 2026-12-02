@@ -24,7 +24,7 @@ import time
 import zipfile
 import math
 import subprocess
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
@@ -2149,39 +2149,92 @@ def _llm_visible_once(
     return _sanitize_visible_answer(retry, question)
 
 def _get_embedding_config():
-    enable = current_app.config.get("EMBEDDING_ENABLE", True)
-    model = current_app.config.get("EMBEDDING_MODEL") or "nomic-embed-text:latest"
-    index_path = current_app.config.get("EMBEDDING_INDEX_PATH") or ""
-    auto_build = current_app.config.get("EMBEDDING_AUTO_BUILD", False)
-    max_rows = int(current_app.config.get("EMBEDDING_MAX_ROWS") or 8000)
-    per_table = int(current_app.config.get("EMBEDDING_PER_TABLE") or 2000)
-    docs_dir = current_app.config.get("EMBEDDING_DOCS_DIR") or ""
-    docs_max_chunks = int(current_app.config.get("EMBEDDING_DOCS_MAX_CHUNKS") or 120)
-    docs_chunk_size = int(current_app.config.get("EMBEDDING_DOCS_CHUNK_SIZE") or 1200)
-    docs_chunk_overlap = int(current_app.config.get("EMBEDDING_DOCS_CHUNK_OVERLAP") or 150)
-    return (
-        enable,
-        model,
-        index_path,
-        auto_build,
-        max_rows,
-        per_table,
-        docs_dir,
-        docs_max_chunks,
-        docs_chunk_size,
-        docs_chunk_overlap,
-    )
+    return {
+        "enable": current_app.config.get("EMBEDDING_ENABLE", True),
+        "service_url": str(
+            current_app.config.get("EMBEDDING_SERVICE_URL")
+            or "http://127.0.0.1:11435"
+        ).rstrip("/"),
+        "model": str(
+            current_app.config.get("EMBEDDING_MODEL")
+            or "jinaai/jina-embeddings-v2-base-zh"
+        ).strip(),
+        "timeout": float(current_app.config.get("EMBEDDING_TIMEOUT") or 120),
+        "batch_size": max(1, int(current_app.config.get("EMBEDDING_BATCH_SIZE") or 16)),
+        "index_path": current_app.config.get("EMBEDDING_INDEX_PATH") or "",
+        "auto_build": bool(current_app.config.get("EMBEDDING_AUTO_BUILD", False)),
+        "max_rows": int(current_app.config.get("EMBEDDING_MAX_ROWS") or 8000),
+        "per_table": int(current_app.config.get("EMBEDDING_PER_TABLE") or 2000),
+        "docs_dir": current_app.config.get("EMBEDDING_DOCS_DIR") or "",
+        "docs_max_chunks": int(
+            current_app.config.get("EMBEDDING_DOCS_MAX_CHUNKS") or 120
+        ),
+        "docs_chunk_size": int(
+            current_app.config.get("EMBEDDING_DOCS_CHUNK_SIZE") or 1200
+        ),
+        "docs_chunk_overlap": int(
+            current_app.config.get("EMBEDDING_DOCS_CHUNK_OVERLAP") or 150
+        ),
+    }
 
-def _ollama_embed(base: str, model: str, text_value: str, timeout: float):
-    url = base.rstrip("/") + "/api/embeddings"
-    payload = {"model": model, "prompt": text_value}
-    resp = requests.post(url, json=payload, timeout=timeout)
+
+def _service_embed_many(
+    service_url: str,
+    model: str,
+    texts: list[str],
+    timeout: float,
+    input_type: str = "passage",
+):
+    if not texts:
+        return []
+    url = service_url.rstrip("/") + "/embed"
+    payload = {"texts": texts, "input_type": input_type}
+    # The embedding endpoint is loopback-only. Disable environment proxies so
+    # HTTP_PROXY cannot redirect this request away from the local service.
+    resp = requests.post(
+        url,
+        json=payload,
+        timeout=(min(5.0, timeout), timeout),
+        proxies={"http": None, "https": None},
+    )
     resp.raise_for_status()
     data = resp.json()
-    embedding = data.get("embedding")
-    if not isinstance(embedding, list):
-        raise RuntimeError("embedding response missing vector")
-    return embedding
+    response_model = str(data.get("model") or "")
+    if response_model and response_model != model:
+        raise RuntimeError(
+            f"embedding model mismatch: configured {model}, service returned {response_model}"
+        )
+    embeddings = data.get("embeddings")
+    if not isinstance(embeddings, list):
+        raise RuntimeError("embedding response missing embeddings")
+    if len(embeddings) != len(texts):
+        raise RuntimeError(
+            f"embedding count mismatch: expected {len(texts)}, got {len(embeddings)}"
+        )
+    dimensions = int(data.get("dimensions") or 0)
+    for vector in embeddings:
+        if not isinstance(vector, list) or not vector:
+            raise RuntimeError("embedding response contains an invalid vector")
+        if dimensions and len(vector) != dimensions:
+            raise RuntimeError("embedding response contains inconsistent dimensions")
+    return embeddings
+
+
+def _service_embed(
+    service_url: str,
+    model: str,
+    text_value: str,
+    timeout: float,
+    input_type: str = "query",
+):
+    vectors = _service_embed_many(
+        service_url,
+        model,
+        [text_value],
+        timeout,
+        input_type=input_type,
+    )
+    return vectors[0]
 
 def _cosine_similarity(a, b):
     if not a or not b:
@@ -2325,26 +2378,24 @@ def _load_embedding_index(path: str):
         return items
 
 def _build_embedding_index(base: str, model: str, timeout: float):
-    (
-        enable,
-        _,
-        index_path,
-        _,
-        max_rows,
-        per_table,
-        docs_dir,
-        docs_max_chunks,
-        docs_chunk_size,
-        docs_chunk_overlap,
-    ) = _get_embedding_config()
+    cfg = _get_embedding_config()
+    enable = cfg["enable"]
+    index_path = cfg["index_path"]
+    max_rows = cfg["max_rows"]
+    per_table = cfg["per_table"]
+    docs_dir = cfg["docs_dir"]
+    docs_max_chunks = cfg["docs_max_chunks"]
+    docs_chunk_size = cfg["docs_chunk_size"]
+    docs_chunk_overlap = cfg["docs_chunk_overlap"]
+    batch_size = cfg["batch_size"]
     if not enable or not index_path:
         return []
-    os.makedirs(os.path.dirname(index_path), exist_ok=True)
+    os.makedirs(os.path.dirname(index_path) or ".", exist_ok=True)
 
-    index_version = str(current_app.config.get("EMBEDDING_INDEX_VERSION") or "2")
+    index_version = str(current_app.config.get("EMBEDDING_INDEX_VERSION") or "3")
     failures = 0
-    items = []
-    started_at = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    candidates = []
+    started_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
     # Documentation is deliberately indexed first. It is small, stable, and
     # directly answers usage/method questions; large record tables must not
@@ -2356,21 +2407,18 @@ def _build_embedding_index(base: str, model: str, timeout: float):
         docs_chunk_overlap,
     )
     for chunk in doc_chunks:
-        if len(items) >= max_rows:
+        if len(candidates) >= max_rows:
             break
-        try:
-            emb = _ollama_embed(base, model, chunk["text"], timeout)
-        except Exception:
-            failures += 1
-            continue
-        items.append(
-            {
-                "type": "doc",
-                "source": chunk["source"],
-                "text": _compact_value(chunk["text"], 700),
-                "search_text": str(chunk["text"])[:1200],
-                "embedding": emb,
-            }
+        candidates.append(
+            (
+                {
+                    "type": "doc",
+                    "source": chunk["source"],
+                    "text": _compact_value(chunk["text"], 700),
+                    "search_text": str(chunk["text"])[:1200],
+                },
+                str(chunk["text"]),
+            )
         )
 
     # Ordered by expected semantic value. Deliberately exclude the 169k-row
@@ -2392,12 +2440,16 @@ def _build_embedding_index(base: str, model: str, timeout: float):
     try:
         with db.engine.connect() as conn:
             for table in curated_tables:
-                if len(items) >= max_rows:
+                if len(candidates) >= max_rows:
                     break
-                cols, col_names = _get_table_columns(table)
+                try:
+                    _, col_names = _get_table_columns(table)
+                except Exception:
+                    failures += 1
+                    continue
                 if not col_names:
                     continue
-                limit = min(per_table, max_rows - len(items))
+                limit = min(per_table, max_rows - len(candidates))
                 if limit <= 0:
                     break
                 sql = text(f"SELECT * FROM `{table}` LIMIT {int(limit)}")
@@ -2407,34 +2459,61 @@ def _build_embedding_index(base: str, model: str, timeout: float):
                     failures += 1
                     continue
                 for row in rows:
-                    if len(items) >= max_rows:
+                    if len(candidates) >= max_rows:
                         break
                     fields = _pick_row_fields(row, col_names, 12, 500)
                     if not fields:
                         continue
                     text_parts = [f"{key}: {value}" for key, value in fields]
                     text_value = f"table: {table}\n" + "\n".join(text_parts)
-                    try:
-                        emb = _ollama_embed(base, model, text_value, timeout)
-                    except Exception:
-                        failures += 1
-                        continue
-                    items.append(
-                        {
-                            "type": "row",
-                            "table": table,
-                            "fields": fields,
-                            "search_text": text_value[:2400],
-                            "embedding": emb,
-                        }
+                    candidates.append(
+                        (
+                            {
+                                "type": "row",
+                                "table": table,
+                                "fields": fields,
+                                "search_text": text_value[:2400],
+                            },
+                            text_value,
+                        )
                     )
     except Exception:
         failures += 1
 
-    if not items:
+    if not candidates:
         raise RuntimeError(
-            "embedding index build produced no vectors; check the Ollama embedding endpoint and model"
+            "embedding index build produced no source records"
         )
+
+    vectors = []
+    for start in range(0, len(candidates), batch_size):
+        batch = candidates[start : start + batch_size]
+        texts = [text_value for _, text_value in batch]
+        try:
+            batch_vectors = _service_embed_many(
+                base,
+                model,
+                texts,
+                timeout,
+                input_type="passage",
+            )
+        except Exception as exc:
+            batch_number = (start // batch_size) + 1
+            raise RuntimeError(
+                f"embedding service failed for batch {batch_number}: {exc}"
+            ) from exc
+        vectors.extend(batch_vectors)
+
+    if len(vectors) != len(candidates):
+        raise RuntimeError(
+            f"embedding index build produced {len(vectors)} vectors "
+            f"for {len(candidates)} source records"
+        )
+
+    items = []
+    for (item, _), vector in zip(candidates, vectors):
+        item["embedding"] = vector
+        items.append(item)
 
     canonical = "".join(
         json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n" for item in items
@@ -2447,14 +2526,25 @@ def _build_embedding_index(base: str, model: str, timeout: float):
         "built_at": started_at,
         "entry_count": len(items),
         "failed_embeddings": failures,
+        "dimensions": len(vectors[0]) if vectors else 0,
         "content_sha256": content_hash,
         "curated_tables": curated_tables,
     }
 
-    with open(index_path, "w", encoding="utf-8") as handle:
-        handle.write(json.dumps(metadata, ensure_ascii=False) + "\n")
-        for item in items:
-            handle.write(json.dumps(item, ensure_ascii=False) + "\n")
+    temp_path = (
+        f"{index_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    )
+    try:
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(metadata, ensure_ascii=False) + "\n")
+            for item in items:
+                handle.write(json.dumps(item, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, index_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
 
     with _EMBED_LOCK:
         global _EMBED_INDEX_META
@@ -2476,14 +2566,19 @@ def _lexical_overlap_score(question: str, candidate: str) -> float:
 
 
 def _semantic_retrieve_with_status(question: str):
-    enable, model, index_path, auto_build, _, _, _, _, _, _ = _get_embedding_config()
+    cfg = _get_embedding_config()
+    enable = cfg["enable"]
+    model = cfg["model"]
+    index_path = cfg["index_path"]
+    auto_build = cfg["auto_build"]
+    service_url = cfg["service_url"]
+    timeout = cfg["timeout"]
     if not enable:
         return "", "", {
             "status": "disabled",
             "degraded": True,
             "message": "Semantic retrieval is disabled; deterministic SQL and full-text retrieval remain active.",
         }
-    base, _, timeout, _, _ = _get_ollama_config()
 
     if not index_path or not os.path.exists(index_path):
         if not auto_build:
@@ -2495,7 +2590,7 @@ def _semantic_retrieve_with_status(question: str):
     index = _load_embedding_index(index_path)
     if not index and auto_build:
         try:
-            index = _build_embedding_index(base, model, timeout)
+            index = _build_embedding_index(service_url, model, timeout)
         except Exception:
             return "", "", {
                 "status": "build_failed",
@@ -2526,7 +2621,13 @@ def _semantic_retrieve_with_status(question: str):
         }
 
     try:
-        qvec = _ollama_embed(base, model, qtext, timeout)
+        qvec = _service_embed(
+            service_url,
+            model,
+            qtext,
+            timeout,
+            input_type="query",
+        )
     except Exception:
         return "", "", {
             "status": "embedding_unavailable",
@@ -9936,11 +10037,17 @@ def chat_message(chat_id):
 @bp.route("/embedding/rebuild", methods=["POST"])
 @admin_write_required
 def embedding_rebuild():
-    enable, model, index_path, _, _, _ = _get_embedding_config()
+    cfg = _get_embedding_config()
+    enable = cfg["enable"]
+    model = cfg["model"]
+    index_path = cfg["index_path"]
     if not enable:
         return jsonify({"error": "embedding disabled"}), 400
-    base, _, timeout, _, _ = _get_ollama_config()
-    items = _build_embedding_index(base, model, timeout)
+    items = _build_embedding_index(
+        cfg["service_url"],
+        model,
+        cfg["timeout"],
+    )
     return jsonify({"ok": True, "count": len(items), "index_path": index_path}), 200
 
 @bp.route("/search", methods=["GET", "POST"])

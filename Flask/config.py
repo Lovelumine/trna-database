@@ -173,7 +173,16 @@ class Config:
     PMID_EXTRACTOR_TIMEOUT = float(os.getenv("PMID_EXTRACTOR_TIMEOUT", "10"))
 
     EMBEDDING_ENABLE = os.getenv("EMBEDDING_ENABLE", "1").strip().lower() not in ("0", "false", "no")
-    EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "nomic-embed-text:latest")
+    EMBEDDING_SERVICE_URL = os.getenv(
+        "EMBEDDING_SERVICE_URL",
+        "http://127.0.0.1:11435",
+    ).strip().rstrip("/")
+    EMBEDDING_MODEL = os.getenv(
+        "EMBEDDING_MODEL",
+        "jinaai/jina-embeddings-v2-base-zh",
+    ).strip()
+    EMBEDDING_TIMEOUT = float(os.getenv("EMBEDDING_TIMEOUT", "120"))
+    EMBEDDING_BATCH_SIZE = max(1, int(os.getenv("EMBEDDING_BATCH_SIZE", "16")))
     EMBEDDING_INDEX_PATH = os.getenv(
         "EMBEDDING_INDEX_PATH",
         os.path.join(os.path.dirname(__file__), "app", "cache", "embeddings.jsonl"),
@@ -188,5 +197,5 @@ class Config:
     EMBEDDING_DOCS_MAX_CHUNKS = int(os.getenv("EMBEDDING_DOCS_MAX_CHUNKS", "120"))
     EMBEDDING_DOCS_CHUNK_SIZE = int(os.getenv("EMBEDDING_DOCS_CHUNK_SIZE", "1200"))
     EMBEDDING_DOCS_CHUNK_OVERLAP = int(os.getenv("EMBEDDING_DOCS_CHUNK_OVERLAP", "150"))
-    EMBEDDING_INDEX_VERSION = os.getenv("EMBEDDING_INDEX_VERSION", "2")
+    EMBEDDING_INDEX_VERSION = os.getenv("EMBEDDING_INDEX_VERSION", "3")
     EMBEDDING_HYBRID_RRF_K = int(os.getenv("EMBEDDING_HYBRID_RRF_K", "60"))

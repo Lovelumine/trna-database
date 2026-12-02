@@ -41,7 +41,7 @@ DeepSeek 的固定科研问题评测集、运行方法和指标定义见
 - 前端: Vue 3, Vite, TypeScript, Element Plus, Vue Router
 - 可视化: ECharts, D3, NGL, vue-echarts, vxe-table
 - 后端: Flask, SQLAlchemy, MySQL, Biopython, Pandas
-- AI 相关: DeepSeek、Xiaomi MiMo、Ollama-compatible chat backend，文档检索与可选 PubMed 工具
+- AI 相关: DeepSeek、Xiaomi MiMo、WorkBuddy / Ollama-compatible chat backend，文档检索、CPU 语义检索与可选 PubMed 工具
 - 部署相关: Gunicorn、可选 MinIO 导出缓存
 
 ## 仓库结构

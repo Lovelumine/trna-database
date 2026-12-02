@@ -34,6 +34,7 @@ uploads
 *.fasta
 *.txt
 !Flask/requirements.txt
+!Flask/services/requirements-embedding.txt
 query.fasta
 
 *.pdb
@@ -43,6 +44,8 @@ pdb
 data/tmp/*
 updated_tRNAtherapeutics.csv
 Flask/app/cache/exports
+Flask/app/cache/embeddings.jsonl
+Flask/app/cache/embeddings.jsonl.tmp.*
 Flask/artifacts/
 
 python scripts
