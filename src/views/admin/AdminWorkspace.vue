@@ -583,6 +583,7 @@
                   <el-select v-model="llmForm.active_provider">
                     <el-option label="Xiaomi MiMo" value="xiaomi" />
                     <el-option label="DeepSeek" value="deepseek" />
+                    <el-option label="WorkBuddy" value="workbuddy" />
                     <el-option label="Ollama" value="ollama" />
                   </el-select>
                 </el-form-item>
@@ -631,6 +632,22 @@
 
                 <el-form-item class="span-2" :label="t('field.xiaomiModels')">
                   <el-input v-model="llmText.xiaomi_models_text" type="textarea" :autosize="{ minRows: 2, maxRows: 4 }" />
+                </el-form-item>
+
+                <el-form-item :label="t('field.workbuddyBaseUrl')">
+                  <el-input v-model="llmForm.workbuddy_base_url" placeholder="https://dsh.lumoxuan.cn/workbuddy-api/v1" />
+                </el-form-item>
+
+                <el-form-item :label="t('field.workbuddyDefaultModel')">
+                  <el-input v-model="llmForm.workbuddy_default_model" placeholder="deepseek-v4.1-flash" />
+                </el-form-item>
+
+                <el-form-item class="span-2" :label="t('field.workbuddyApiKey')">
+                  <el-input v-model="llmForm.workbuddy_api_key" type="password" show-password placeholder="Bearer token" />
+                </el-form-item>
+
+                <el-form-item class="span-2" :label="t('field.workbuddyModels')">
+                  <el-input v-model="llmText.workbuddy_models_text" type="textarea" :autosize="{ minRows: 2, maxRows: 4 }" />
                 </el-form-item>
 
                 <el-form-item :label="t('field.ollamaBaseUrl')">
@@ -1367,12 +1384,17 @@ const llmForm = reactive<AdminLLMSettings>({
   xiaomi_api_key: '',
   xiaomi_default_model: '',
   xiaomi_models: [],
+  workbuddy_base_url: '',
+  workbuddy_api_key: '',
+  workbuddy_default_model: '',
+  workbuddy_models: [],
   model_options: []
 });
 const llmText = reactive({
   ollama_models_text: '',
   deepseek_models_text: '',
-  xiaomi_models_text: ''
+  xiaomi_models_text: '',
+  workbuddy_models_text: ''
 });
 const workflowForm = reactive<AdminAIWorkflowSettings>({
   workflow_enable: true,
@@ -1408,12 +1430,13 @@ const providerLabel = computed(() => {
   const labels: Record<string, string> = {
     xiaomi: 'Xiaomi MiMo',
     deepseek: 'DeepSeek',
+    workbuddy: 'WorkBuddy',
     ollama: 'Ollama'
   };
   return labels[llmForm.active_provider] || llmForm.active_provider || 'Unknown';
 });
 const llmModelOptions = computed(() => {
-  const raw = `${llmText.xiaomi_models_text},${llmText.deepseek_models_text},${llmText.ollama_models_text}`;
+  const raw = `${llmText.xiaomi_models_text},${llmText.deepseek_models_text},${llmText.workbuddy_models_text},${llmText.ollama_models_text}`;
   return raw
     .replace(/\n/g, ',')
     .split(',')
@@ -1428,6 +1451,9 @@ const activeModelLabel = computed(() => {
   }
   if (llmForm.active_provider === 'xiaomi') {
     return String(llmForm.xiaomi_default_model || '').trim();
+  }
+  if (llmForm.active_provider === 'workbuddy') {
+    return String(llmForm.workbuddy_default_model || '').trim() || 'deepseek-v4.1-flash';
   }
   return String(llmForm.ollama_default_model || '').trim() || '';
 });
@@ -2939,9 +2965,13 @@ function applyLLMSettings(settings: AdminLLMSettings | null) {
   llmForm.xiaomi_base_url = settings.xiaomi_base_url || '';
   llmForm.xiaomi_api_key = settings.xiaomi_api_key || '';
   llmForm.xiaomi_default_model = settings.xiaomi_default_model || '';
+  llmForm.workbuddy_base_url = settings.workbuddy_base_url || '';
+  llmForm.workbuddy_api_key = settings.workbuddy_api_key || '';
+  llmForm.workbuddy_default_model = settings.workbuddy_default_model || '';
   llmText.ollama_models_text = Array.isArray(settings.ollama_models) ? settings.ollama_models.join(', ') : '';
   llmText.deepseek_models_text = Array.isArray(settings.deepseek_models) ? settings.deepseek_models.join(', ') : '';
   llmText.xiaomi_models_text = Array.isArray(settings.xiaomi_models) ? settings.xiaomi_models.join(', ') : '';
+  llmText.workbuddy_models_text = Array.isArray(settings.workbuddy_models) ? settings.workbuddy_models.join(', ') : '';
 }
 
 function applyWorkflowSettings(settings: AdminAIWorkflowSettings | null) {
@@ -3340,7 +3370,11 @@ async function saveLLMConfig() {
       xiaomi_base_url: llmForm.xiaomi_base_url,
       xiaomi_api_key: llmForm.xiaomi_api_key,
       xiaomi_default_model: llmForm.xiaomi_default_model,
-      xiaomi_models: llmText.xiaomi_models_text
+      xiaomi_models: llmText.xiaomi_models_text,
+      workbuddy_base_url: llmForm.workbuddy_base_url,
+      workbuddy_api_key: llmForm.workbuddy_api_key,
+      workbuddy_default_model: llmForm.workbuddy_default_model,
+      workbuddy_models: llmText.workbuddy_models_text
     });
     applyLLMSettings(settings);
     ElMessage.success(t('msg.llmSaved'));

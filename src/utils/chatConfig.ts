@@ -5,6 +5,7 @@ export type ChatModelConfig = {
   ollama_models?: string[];
   deepseek_models?: string[];
   xiaomi_models?: string[];
+  workbuddy_models?: string[];
 };
 
 export type ChatModelSelection = {

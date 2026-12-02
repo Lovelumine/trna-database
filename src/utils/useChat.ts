@@ -58,6 +58,7 @@ type ChatSession = {
   progressToolTrace: Ref<ChatToolTrace[]>;
   progressJudgeTrace: Ref<ChatJudgeTrace[]>;
   progressDraftPreview: Ref<ChatDraftPreview | null>;
+  progressRequestId: Ref<string>;
 };
 
 type SendOptions = {
@@ -178,7 +179,8 @@ const getSession = (key: string, apiKey: string): ChatSession => {
     progressDetail: ref(''),
     progressToolTrace: ref<ChatToolTrace[]>([]),
     progressJudgeTrace: ref<ChatJudgeTrace[]>([]),
-    progressDraftPreview: ref<ChatDraftPreview | null>(null)
+    progressDraftPreview: ref<ChatDraftPreview | null>(null),
+    progressRequestId: ref('')
   };
   sessions.set(key, session);
   return session;
@@ -406,6 +408,10 @@ export function useChat(apiKey: string, options: UseChatOptions = {}) {
           try {
             const parsed = JSON.parse(jsonStr);
             const eventType = String(parsed?.type || 'content');
+            if (eventType === 'request') {
+              session.progressRequestId.value = sanitizeAssistantText(parsed?.request_id).trim();
+              continue;
+            }
             if (eventType === 'error') {
               // Error payloads can contain provider exceptions, SQLAlchemy
               // statements, or other internal details. Never append them to an
@@ -427,6 +433,31 @@ export function useChat(apiKey: string, options: UseChatOptions = {}) {
               streamFailed = true;
               await reader.cancel();
               break;
+            }
+            if (eventType === 'retrieval_status') {
+              const semanticStatus =
+                sanitizeAssistantText(parsed?.status, 'unknown').trim() || 'unknown';
+              if (Boolean(parsed?.degraded)) {
+                session.progressStatus.value = 'Using retrieval fallback';
+                session.progressDetail.value =
+                  sanitizeAssistantText(parsed?.message).trim() ||
+                  'Deterministic SQL and full-text retrieval remain active.';
+                session.progressToolTrace.value = [
+                  ...session.progressToolTrace.value,
+                  {
+                    id: Date.now() + session.progressToolTrace.value.length,
+                    tool: 'Semantic retrieval',
+                    summary: `Status: ${semanticStatus}`
+                  }
+                ];
+              }
+              continue;
+            }
+            if (eventType === 'security') {
+              session.progressStatus.value = 'Safety policy applied';
+              session.progressDetail.value =
+                'The request was blocked before any model or data access.';
+              continue;
             }
             if (eventType === 'status') {
               session.progressStatus.value = sanitizeAssistantText(

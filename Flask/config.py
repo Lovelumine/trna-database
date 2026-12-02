@@ -72,6 +72,12 @@ class Config:
     DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
     DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-pro")
     DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    WORKBUDDY_BASE_URL = os.getenv(
+        "WORKBUDDY_BASE_URL",
+        "https://dsh.lumoxuan.cn/workbuddy-api/v1",
+    ).strip()
+    WORKBUDDY_MODEL = os.getenv("WORKBUDDY_MODEL", "deepseek-v4.1-flash").strip()
+    WORKBUDDY_API_KEY = os.getenv("WORKBUDDY_API_KEY", "").strip()
     XIAOMI_BASE_URL = os.getenv("XIAOMI_BASE_URL", "https://api.xiaomimimo.com/v1")
     XIAOMI_MODEL = os.getenv("XIAOMI_MODEL", "mimo-v2.5-pro")
     XIAOMI_API_KEY = (os.getenv("XIAOMI_API_KEY") or os.getenv("MIMO_API_KEY", "")).strip()
@@ -114,6 +120,20 @@ class Config:
         ),
     )
     OLLAMA_MAX_MESSAGES = int(os.getenv("OLLAMA_MAX_MESSAGES", "20"))
+    CHAT_SESSION_TTL_SECONDS = int(os.getenv("CHAT_SESSION_TTL_SECONDS", "86400"))
+    CHAT_SESSION_MAX_ENTRIES = int(os.getenv("CHAT_SESSION_MAX_ENTRIES", "1000"))
+
+    AI_RATE_LIMIT_ENABLE = os.getenv("AI_RATE_LIMIT_ENABLE", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    AI_REQUESTS_PER_MINUTE = int(os.getenv("AI_REQUESTS_PER_MINUTE", "12"))
+    AI_REQUESTS_PER_DAY = int(os.getenv("AI_REQUESTS_PER_DAY", "300"))
+    AI_MAX_MODEL_CALLS_PER_REQUEST = int(
+        os.getenv("AI_MAX_MODEL_CALLS_PER_REQUEST", "20")
+    )
+    AI_MAX_OUTPUT_CHARS = int(os.getenv("AI_MAX_OUTPUT_CHARS", "50000"))
 
     RAG_ENABLE = os.getenv("RAG_ENABLE", "1").strip().lower() not in ("0", "false", "no")
     RAG_TABLES = os.getenv("RAG_TABLES", "")
@@ -159,8 +179,8 @@ class Config:
         os.path.join(os.path.dirname(__file__), "app", "cache", "embeddings.jsonl"),
     )
     EMBEDDING_AUTO_BUILD = os.getenv("EMBEDDING_AUTO_BUILD", "0").strip().lower() in ("1", "true", "yes")
-    EMBEDDING_MAX_ROWS = int(os.getenv("EMBEDDING_MAX_ROWS", "8000"))
-    EMBEDDING_PER_TABLE = int(os.getenv("EMBEDDING_PER_TABLE", "2000"))
+    EMBEDDING_MAX_ROWS = int(os.getenv("EMBEDDING_MAX_ROWS", "1200"))
+    EMBEDDING_PER_TABLE = int(os.getenv("EMBEDDING_PER_TABLE", "120"))
     EMBEDDING_DOCS_DIR = os.getenv(
         "EMBEDDING_DOCS_DIR",
         os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "public", "docs")),
@@ -168,3 +188,5 @@ class Config:
     EMBEDDING_DOCS_MAX_CHUNKS = int(os.getenv("EMBEDDING_DOCS_MAX_CHUNKS", "120"))
     EMBEDDING_DOCS_CHUNK_SIZE = int(os.getenv("EMBEDDING_DOCS_CHUNK_SIZE", "1200"))
     EMBEDDING_DOCS_CHUNK_OVERLAP = int(os.getenv("EMBEDDING_DOCS_CHUNK_OVERLAP", "150"))
+    EMBEDDING_INDEX_VERSION = os.getenv("EMBEDDING_INDEX_VERSION", "2")
+    EMBEDDING_HYBRID_RRF_K = int(os.getenv("EMBEDDING_HYBRID_RRF_K", "60"))

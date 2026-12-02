@@ -30,6 +30,9 @@ def build_test_app(register_routes: bool = False) -> Flask:
         INTENT_ROUTER_ENABLE=False,
         RAG_ENABLE=True,
         STRICT_EVIDENCE_MODE=False,
+        AI_RATE_LIMIT_ENABLE=False,
+        AI_MAX_MODEL_CALLS_PER_REQUEST=24,
+        AI_MAX_OUTPUT_CHARS=50_000,
     )
     if register_routes:
         app.register_blueprint(routes.bp)
@@ -105,6 +108,7 @@ def test_llm_audit_redaction_removes_provider_keys():
         "active_provider": "xiaomi",
         "deepseek_api_key": "test-deepseek-secret",
         "xiaomi_api_key": "test-xiaomi-secret",
+        "workbuddy_api_key": "test-workbuddy-secret",
     }
 
     redacted = settings_store.redact_llm_settings_for_audit(original)
@@ -113,8 +117,74 @@ def test_llm_audit_redaction_removes_provider_keys():
     assert original["xiaomi_api_key"] == "test-xiaomi-secret"
     assert redacted["deepseek_api_key"] == "[REDACTED]"
     assert redacted["xiaomi_api_key"] == "[REDACTED]"
+    assert redacted["workbuddy_api_key"] == "[REDACTED]"
     assert "test-deepseek-secret" not in serialized
     assert "test-xiaomi-secret" not in serialized
+    assert "test-workbuddy-secret" not in serialized
+
+
+def test_workbuddy_llm_settings_roundtrip(app_ctx: Flask, monkeypatch: pytest.MonkeyPatch):
+    store = {
+        "llm_active_provider": "workbuddy",
+        "llm_active_model": "deepseek-v4.1-flash",
+        "llm_timeout": "120",
+        "llm_max_messages": "20",
+        "llm_system_prompt": "You are Yingying.",
+        "llm_ollama_base_url": "http://127.0.0.1:11434",
+        "llm_ollama_default_model": "",
+        "llm_ollama_models_json": "[]",
+        "llm_deepseek_base_url": "https://api.deepseek.com",
+        "llm_deepseek_api_key": "test-deepseek-key",
+        "llm_deepseek_default_model": "deepseek-v4-pro",
+        "llm_deepseek_models_json": '["deepseek-v4-pro"]',
+        "llm_xiaomi_base_url": "https://api.xiaomimimo.com/v1",
+        "llm_xiaomi_api_key": "",
+        "llm_xiaomi_default_model": "mimo-v2.5-pro",
+        "llm_xiaomi_models_json": '["mimo-v2.5-pro"]',
+        "llm_workbuddy_base_url": "https://dsh.example.test/workbuddy-api/v1",
+        "llm_workbuddy_api_key": "test-workbuddy-key",
+        "llm_workbuddy_default_model": "deepseek-v4.1-flash",
+        "llm_workbuddy_models_json": '["deepseek-v4.1-flash","hy4flash-free"]',
+    }
+
+    monkeypatch.setattr(settings_store, "ensure_default_app_settings", lambda: None)
+    monkeypatch.setattr(settings_store, "get_setting", lambda key, default="": store.get(key, default))
+    monkeypatch.setattr(settings_store, "set_setting", lambda key, value: store.__setitem__(key, "" if value is None else str(value)))
+    monkeypatch.setattr(settings_store, "db", SimpleNamespace(session=SimpleNamespace(commit=lambda: None)))
+
+    initial = settings_store.get_llm_settings(include_secrets=True)
+    assert initial["active_provider"] == "workbuddy"
+    assert initial["active_model"] == "deepseek-v4.1-flash"
+    assert initial["workbuddy_models"] == ["deepseek-v4.1-flash", "hy4flash-free"]
+    assert initial["workbuddy_api_key"] == "test-workbuddy-key"
+
+    _, updated = settings_store.save_llm_settings(
+        {
+            "active_provider": "workbuddy",
+            "active_model": "deepseek-v4.1-flash",
+            "timeout": 90,
+            "max_messages": 16,
+            "system_prompt": "You are Yingying.",
+            "ollama_base_url": "http://127.0.0.1:11434",
+            "ollama_default_model": "",
+            "ollama_models": [],
+            "deepseek_base_url": "https://api.deepseek.com",
+            "deepseek_default_model": "deepseek-v4-pro",
+            "deepseek_models": ["deepseek-v4-pro"],
+            "xiaomi_base_url": "https://api.xiaomimimo.com/v1",
+            "xiaomi_default_model": "mimo-v2.5-pro",
+            "xiaomi_models": ["mimo-v2.5-pro"],
+            "workbuddy_base_url": "https://dsh.example.test/workbuddy-api/v1",
+            "workbuddy_api_key": "replacement-workbuddy-key",
+            "workbuddy_default_model": "deepseek-v4.1-flash",
+            "workbuddy_models": ["deepseek-v4.1-flash", "hy4flash-free"],
+        }
+    )
+
+    assert updated["active_provider"] == "workbuddy"
+    assert updated["active_model"] == "deepseek-v4.1-flash"
+    assert updated["workbuddy_api_key"] == "replacement-workbuddy-key"
+    assert store["llm_workbuddy_base_url"] == "https://dsh.example.test/workbuddy-api/v1"
 
 
 def test_embedding_rebuild_requires_admin_session():
@@ -187,6 +257,41 @@ def test_xiaomi_runtime_is_selected_by_model(monkeypatch: pytest.MonkeyPatch):
     assert runtime["xiaomi_base_url"] == "https://api.xiaomimimo.com/v1"
 
 
+def test_workbuddy_runtime_is_selected_by_model(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        routes,
+        "get_llm_settings",
+        lambda include_secrets=True: {
+            "active_provider": "deepseek",
+            "active_model": "deepseek-v4-pro",
+            "timeout": 120,
+            "max_messages": 20,
+            "system_prompt": "You are Yingying.",
+            "ollama_base_url": "http://127.0.0.1:11434",
+            "ollama_models": [],
+            "deepseek_base_url": "https://api.deepseek.com",
+            "deepseek_api_key": "test-deepseek-key",
+            "deepseek_default_model": "deepseek-v4-pro",
+            "deepseek_models": ["deepseek-v4-pro"],
+            "xiaomi_base_url": "https://api.xiaomimimo.com/v1",
+            "xiaomi_api_key": "",
+            "xiaomi_default_model": "mimo-v2.5-pro",
+            "xiaomi_models": ["mimo-v2.5-pro"],
+            "workbuddy_base_url": "https://dsh.lumoxuan.cn/workbuddy-api/v1",
+            "workbuddy_api_key": "test-workbuddy-key",
+            "workbuddy_default_model": "deepseek-v4.1-flash",
+            "workbuddy_models": ["deepseek-v4.1-flash", "hy4flash-free"],
+            "model_options": ["deepseek-v4-pro", "mimo-v2.5-pro", "deepseek-v4.1-flash", "hy4flash-free"],
+        },
+    )
+
+    runtime = routes._get_llm_runtime("deepseek-v4.1-flash")
+
+    assert runtime["provider"] == "workbuddy"
+    assert runtime["model"] == "deepseek-v4.1-flash"
+    assert runtime["workbuddy_base_url"] == "https://dsh.lumoxuan.cn/workbuddy-api/v1"
+
+
 def test_xiaomi_once_uses_openai_compatible_request(monkeypatch: pytest.MonkeyPatch):
     captured = {}
 
@@ -221,6 +326,130 @@ def test_xiaomi_once_uses_openai_compatible_request(monkeypatch: pytest.MonkeyPa
     assert captured["json"]["thinking"] == {"type": "disabled"}
     assert "reasoning_effort" not in captured["json"]
     assert captured["allow_redirects"] is False
+
+
+def test_workbuddy_once_uses_openai_compatible_request(monkeypatch: pytest.MonkeyPatch):
+    captured = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": "WorkBuddy response"}}]}
+
+    def fake_post(url, **kwargs):
+        captured["url"] = url
+        captured.update(kwargs)
+        return FakeResponse()
+
+    monkeypatch.setattr(routes.requests, "post", fake_post)
+
+    answer = routes._workbuddy_once(
+        "https://dsh.lumoxuan.cn/workbuddy-api/v1/",
+        "test-workbuddy-key",
+        "deepseek-v4.1-flash",
+        [{"role": "user", "content": "Hello"}],
+        30,
+    )
+
+    assert answer == "WorkBuddy response"
+    assert captured["url"] == "https://dsh.lumoxuan.cn/workbuddy-api/v1/chat/completions"
+    assert captured["headers"]["Authorization"] == "Bearer test-workbuddy-key"
+    assert captured["json"] == {
+        "model": "deepseek-v4.1-flash",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "stream": False,
+    }
+    assert captured["allow_redirects"] is False
+
+
+def test_workbuddy_stream_parses_openai_compatible_sse(monkeypatch: pytest.MonkeyPatch):
+    captured = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def iter_lines(self, decode_unicode=False):
+            assert decode_unicode is True
+            return iter(
+                [
+                    'data: {"choices":[{"delta":{"content":"Work"},"finish_reason":null}]}',
+                    'data: {"choices":[{"delta":{"content":"Buddy"},"finish_reason":"stop"}]}',
+                    "data: [DONE]",
+                ]
+            )
+
+    response = FakeResponse()
+
+    def fake_post(url, **kwargs):
+        captured["url"] = url
+        captured.update(kwargs)
+        return response
+
+    monkeypatch.setattr(routes.requests, "post", fake_post)
+
+    chunks = list(
+        routes._workbuddy_stream(
+            "https://dsh.lumoxuan.cn/workbuddy-api/v1",
+            "test-workbuddy-key",
+            "deepseek-v4.1-flash",
+            [{"role": "user", "content": "Hello"}],
+            30,
+        )
+    )
+
+    assert chunks == [("Work", False), ("Buddy", True)]
+    assert captured["stream"] is True
+    assert captured["json"]["stream"] is True
+    assert captured["allow_redirects"] is False
+    assert response.encoding == "utf-8"
+
+
+def test_workbuddy_failure_before_output_falls_back_to_deepseek(monkeypatch: pytest.MonkeyPatch):
+    runtime = {
+        "provider": "workbuddy",
+        "model": "deepseek-v4.1-flash",
+        "timeout": 30,
+        "workbuddy_base_url": "https://dsh.example.test/workbuddy-api/v1",
+        "workbuddy_api_key": "workbuddy-test-secret",
+    }
+    called = {"workbuddy": 0, "deepseek": 0}
+
+    def broken_workbuddy(*args, **kwargs):
+        called["workbuddy"] += 1
+        raise _http_error(503)
+
+    monkeypatch.setattr(routes, "_workbuddy_stream", broken_workbuddy)
+    monkeypatch.setattr(
+        routes,
+        "_get_llm_runtime",
+        lambda requested_model="", requested_provider="": {
+            "provider": "deepseek",
+            "model": "deepseek-v4-pro",
+            "deepseek_base_url": "https://api.deepseek.com",
+            "deepseek_api_key": "deepseek-test-secret",
+            "timeout": 30,
+        },
+    )
+
+    def fake_deepseek_stream(*args, **kwargs):
+        called["deepseek"] += 1
+        yield "fallback", True
+
+    monkeypatch.setattr(routes, "_deepseek_stream", fake_deepseek_stream)
+    app = build_test_app()
+    with app.app_context():
+        chunks = list(routes._llm_stream(runtime, [{"role": "user", "content": "hello"}]))
+
+    assert chunks == [("fallback", True)]
+    assert called == {"workbuddy": 1, "deepseek": 1}
+    assert routes._provider_execution_metadata(runtime) == {
+        "logical_provider": "workbuddy",
+        "final_endpoint": "deepseek",
+        "fallback_used": True,
+    }
 
 
 def test_xiaomi_stream_parses_openai_compatible_sse(monkeypatch: pytest.MonkeyPatch):
@@ -890,6 +1119,107 @@ def test_generic_database_introduction_gets_deterministic_sample_plan():
             "params": {"table": "Engineered_sup_tRNA", "page": 1, "page_size": 3},
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("question", "expected_table"),
+    [
+        ("trna_records 有多少条记录？", "trna_records"),
+        ("How many records are in genomes?", "genomes"),
+        ("Engineered_sup_tRNA 的数量是多少？", "Engineered_sup_tRNA"),
+        ("tRNA-Ribosome Interactions 有几条？", "trna_ribosome_interactions"),
+    ],
+)
+def test_count_target_resolves_public_table_names(question: str, expected_table: str):
+    assert routes._resolve_count_target_table(question) == expected_table
+
+
+def test_count_question_adds_exact_table_count_plan():
+    plan = routes._augment_plan_with_heuristics(
+        [{"tool": "table_rows", "params": {"table": "trna_records", "page_size": 3}}],
+        "trna_records 有多少条记录？",
+        4,
+    )
+
+    assert plan[0] == {"tool": "table_count", "params": {"table": "trna_records"}}
+
+
+def test_table_count_rejects_sensitive_tables_before_database_access(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        routes,
+        "db",
+        SimpleNamespace(
+            inspect=lambda engine: (_ for _ in ()).throw(
+                AssertionError("sensitive table rejected before inspection")
+            ),
+            engine=object(),
+        ),
+    )
+
+    result = routes._execute_tool("table_count", {"table": "admin_users"})
+
+    assert result["status"] == 400
+    assert "public count tables" in result["error"]
+
+
+def test_table_count_returns_exact_live_count(monkeypatch: pytest.MonkeyPatch):
+    class FakeResult:
+        def scalar(self):
+            return 169256
+
+    class FakeConnection:
+        def execute(self, statement):
+            assert "`trna_records`" in str(statement)
+            return FakeResult()
+
+    class FakeConnect:
+        def __enter__(self):
+            return FakeConnection()
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr(
+        routes,
+        "db",
+        SimpleNamespace(
+            inspect=lambda engine: SimpleNamespace(get_table_names=lambda: ["trna_records"]),
+            engine=SimpleNamespace(connect=lambda: FakeConnect()),
+        ),
+    )
+
+    result = routes._execute_tool("table_count", {"table": "trna_records"})
+
+    assert result == {"table": "trna_records", "total": 169256}
+
+
+def test_rag_count_handles_named_trna_records_table(monkeypatch: pytest.MonkeyPatch):
+    class FakeResult:
+        def scalar(self):
+            return 169256
+
+    class FakeConnection:
+        def execute(self, statement):
+            assert "`trna_records`" in str(statement)
+            return FakeResult()
+
+    class FakeConnect:
+        def __enter__(self):
+            return FakeConnection()
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr(
+        routes,
+        "db",
+        SimpleNamespace(engine=SimpleNamespace(connect=lambda: FakeConnect())),
+    )
+
+    context, evidence = routes._rag_count("trna_records 有多少条记录？")
+
+    assert "169256" in context
+    assert "trna_records" in evidence
 
 
 def test_visible_answer_blocks_repeated_mimo_tool_markup(monkeypatch: pytest.MonkeyPatch):

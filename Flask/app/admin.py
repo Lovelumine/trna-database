@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
+import fcntl
 import json
+import os
 import secrets
+import tempfile
+from contextlib import contextmanager
 from datetime import datetime
 from functools import wraps
 
@@ -9,7 +13,16 @@ from sqlalchemy.exc import OperationalError
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from . import db
-from .models import AdminAuditLog, AdminUser, MediaAsset, MediaBinding
+from .models import (
+    AdminAuditLog,
+    AdminUser,
+    AIQuotaWindow,
+    AIRequestTrace,
+    ChatMessage,
+    ChatSession,
+    MediaAsset,
+    MediaBinding,
+)
 
 ADMIN_SESSION_KEY = "ensure_admin_user_id"
 ADMIN_USERNAME_KEY = "ensure_admin_username"
@@ -17,13 +30,38 @@ ADMIN_ROLE_KEY = "ensure_admin_role"
 ADMIN_CSRF_KEY = "ensure_admin_csrf"
 
 
+@contextmanager
+def _admin_schema_lock():
+    path = os.path.join(
+        tempfile.gettempdir(),
+        f"ensure-admin-schema-{os.getuid()}.lock",
+    )
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
 def ensure_admin_tables():
-    for table in (AdminUser.__table__, AdminAuditLog.__table__, MediaAsset.__table__, MediaBinding.__table__):
-        try:
-            table.create(bind=db.engine, checkfirst=True)
-        except OperationalError as exc:
-            if "already exists" not in str(exc).lower():
-                raise
+    with _admin_schema_lock():
+        for table in (
+            AdminUser.__table__,
+            AdminAuditLog.__table__,
+            MediaAsset.__table__,
+            MediaBinding.__table__,
+            ChatSession.__table__,
+            ChatMessage.__table__,
+            AIRequestTrace.__table__,
+            AIQuotaWindow.__table__,
+        ):
+            try:
+                table.create(bind=db.engine, checkfirst=True)
+            except OperationalError as exc:
+                if "already exists" not in str(exc).lower():
+                    raise
 
 
 def _json_text(value):

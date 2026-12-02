@@ -42,6 +42,10 @@ export type AdminLLMSettings = {
   xiaomi_api_key: string;
   xiaomi_default_model: string;
   xiaomi_models: string[];
+  workbuddy_base_url: string;
+  workbuddy_api_key: string;
+  workbuddy_default_model: string;
+  workbuddy_models: string[];
   model_options: string[];
 };
 

@@ -15,6 +15,7 @@ import hmac
 import json
 import hashlib
 import io
+import inspect
 import mimetypes
 import os
 import secrets
@@ -46,6 +47,22 @@ from .admin import (
     verify_admin_credentials,
 )
 from .models import AdminAuditLog, MediaAsset, MediaBinding
+from .ai_contracts import ToolContractError, validate_tool_params
+from .ai_guardrails import detect_prompt_injection, fixed_security_refusal
+from .ai_runtime import (
+    ModelBudgetExceeded,
+    append_message as runtime_append_message,
+    begin_model_budget,
+    begin_request_trace,
+    check_rate_limit,
+    consume_model_call,
+    create_session as runtime_create_session,
+    current_trace,
+    get_session as runtime_get_session,
+    replace_history as runtime_replace_history,
+    reset_model_budget,
+    reset_request_trace,
+)
 from .settings_store import (
     get_setting,
     get_ai_workflow_settings,
@@ -81,6 +98,19 @@ EXPORT_TABLES = [
     "ef_tu",
 ]
 
+PUBLIC_COUNT_TABLES = tuple(
+    dict.fromkeys(
+        EXPORT_TABLES
+        + [
+            "trna_records",
+            "genomes",
+            "trna_ribosome_interactions",
+            "pmid_article_info_extended",
+            "engineered_sup_trna_perpos_counts",
+        ]
+    )
+)
+
 EXPORT_NAME_BY_TABLE = {
     "coding_variation_cancer": "Coding Variation in Cancer",
     "coding_variation_genetic_disease": "Coding Variation in Disease",
@@ -91,6 +121,59 @@ EXPORT_NAME_BY_TABLE = {
     "aars_recognition": "aaRS Recognition",
     "ef_tu": "EF-Tu recognition site",
 }
+
+PUBLIC_COUNT_TABLE_ALIASES = {
+    **EXPORT_NAME_BY_TABLE,
+    "trna_records": "tRNA Records",
+    "genomes": "Genomes",
+    "trna_ribosome_interactions": "tRNA-Ribosome Interactions",
+    "pmid_article_info_extended": "PMID Article Cache",
+    "engineered_sup_trna_perpos_counts": "Engineered Per-position Counts",
+}
+_AI_PUBLIC_TABLES = frozenset(PUBLIC_COUNT_TABLES)
+
+
+def _normalize_public_table_name(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    by_lower = {table.lower(): table for table in PUBLIC_COUNT_TABLES}
+    canonical = by_lower.get(raw.lower())
+    if canonical:
+        return canonical
+    for table, display in PUBLIC_COUNT_TABLE_ALIASES.items():
+        if display.lower() == raw.lower():
+            return table
+    compact = re.sub(r"[^a-z0-9]+", "", raw.lower())
+    if not compact:
+        return ""
+    for table in PUBLIC_COUNT_TABLES:
+        if re.sub(r"[^a-z0-9]+", "", table.lower()) == compact:
+            return table
+    for table, display in PUBLIC_COUNT_TABLE_ALIASES.items():
+        if re.sub(r"[^a-z0-9]+", "", display.lower()) == compact:
+            return table
+    return ""
+
+
+def _resolve_count_target_tables(question: str) -> list:
+    q = str(question or "").lower()
+    if not q or not _is_count_question(q):
+        return []
+    matches = []
+    for table in sorted(PUBLIC_COUNT_TABLES, key=len, reverse=True):
+        aliases = [table, PUBLIC_COUNT_TABLE_ALIASES.get(table, "")]
+        if any(alias and alias.lower() in q for alias in aliases):
+            matches.append(table)
+    if not matches:
+        return []
+    # Keep canonical whitelist order for stable plans and evidence.
+    return [table for table in PUBLIC_COUNT_TABLES if table in matches]
+
+
+def _resolve_count_target_table(question: str) -> str:
+    targets = _resolve_count_target_tables(question)
+    return targets[0] if targets else ""
 
 
 def _normalize_table_name(value: str) -> str:
@@ -134,10 +217,12 @@ _CHAT_SESSION_MAX_ENTRIES = 1_000
 _EMBED_LOCK = threading.Lock()
 _EMBED_INDEX = []
 _EMBED_INDEX_MTIME = 0.0
+_EMBED_INDEX_META = {}
 
 _TOOL_NAMES = {
     "current_time",
     "tables_list",
+    "table_count",
     "table_info",
     "table_rows",
     "table_stats",
@@ -154,7 +239,15 @@ _TOOL_NAMES = {
     "repo_file",
 }
 
-_TABLE_DEEPEN_TOOLS = {"tables_list", "table_info", "table_rows", "table_stats", "ensure_lookup", "search_alignment"}
+_TABLE_DEEPEN_TOOLS = {
+    "tables_list",
+    "table_count",
+    "table_info",
+    "table_rows",
+    "table_stats",
+    "ensure_lookup",
+    "search_alignment",
+}
 _PUBMED_DEEPEN_TOOLS = {"pubmed_search", "pubmed_fetch"}
 _DOC_DEEPEN_TOOLS = {"docs_list", "docs_search", "doc_get", "site_map", "api_reference", "repo_search", "repo_file"}
 
@@ -164,7 +257,7 @@ _INTERNAL_TOOL_MARKUP_RE = re.compile(
     r"[\"']tool_calls[\"']\s*:\s*\[|"
     r"[\"']function[\"']\s*:\s*\{(?=[^{}]{0,800}[\"'](?:name|arguments)[\"']\s*:)|"
     r"[\"']type[\"']\s*:\s*[\"']function[\"'](?=[^{}]{0,800}[\"'](?:function|arguments)[\"']\s*:)|"
-    r"[\"'](?:function|name)[\"']\s*:\s*[\"'](?:query_db|database_query|current_time|tables_list|table_info|table_rows|table_stats|search_alignment|ensure_lookup|pubmed_search|pubmed_fetch|docs_list|docs_search|doc_get|site_map|api_reference|repo_search|repo_file)[\"'](?=[^{}\n]{0,800}[\"']arguments[\"']\s*:)|"
+    r"[\"'](?:function|name)[\"']\s*:\s*[\"'](?:query_db|database_query|current_time|tables_list|table_count|table_info|table_rows|table_stats|search_alignment|ensure_lookup|pubmed_search|pubmed_fetch|docs_list|docs_search|doc_get|site_map|api_reference|repo_search|repo_file)[\"'](?=[^{}\n]{0,800}[\"']arguments[\"']\s*:)|"
     r"\[\s*SQL\s*:\s*(?:SELECT|WITH|INSERT|UPDATE|DELETE|PRAGMA|EXPLAIN)\b|"
     r"(?:query_db|database_query)\s*\(|"
     r"(?:^|[\n;])\s*(?:SELECT\s+(?=[^\n;]{0,400}(?:COUNT\s*\(|\bAS\b|,|\*))"
@@ -243,6 +336,7 @@ def _get_llm_runtime(requested_model: str = "", requested_provider: str = "") ->
     ollama_models = cfg.get("ollama_models") or []
     deepseek_models = cfg.get("deepseek_models") or []
     xiaomi_models = cfg.get("xiaomi_models") or []
+    workbuddy_models = cfg.get("workbuddy_models") or []
     active_provider = str(cfg.get("active_provider") or "deepseek").strip().lower()
 
     if not provider:
@@ -250,18 +344,21 @@ def _get_llm_runtime(requested_model: str = "", requested_provider: str = "") ->
             provider = "deepseek"
         elif model and model in xiaomi_models:
             provider = "xiaomi"
+        elif model and model in workbuddy_models:
+            provider = "workbuddy"
         elif model and model in ollama_models:
             provider = "ollama"
         else:
             provider = active_provider
 
-    supported_providers = ("ollama", "deepseek", "xiaomi")
+    supported_providers = ("ollama", "deepseek", "xiaomi", "workbuddy")
     if provider not in supported_providers:
         provider = active_provider if active_provider in supported_providers else "deepseek"
 
     provider_models = {
         "deepseek": deepseek_models,
         "xiaomi": xiaomi_models,
+        "workbuddy": workbuddy_models,
         "ollama": ollama_models,
     }.get(provider, [])
     if model and provider_models and model not in provider_models:
@@ -275,6 +372,7 @@ def _get_llm_runtime(requested_model: str = "", requested_provider: str = "") ->
         model = {
             "deepseek": str(cfg.get("deepseek_default_model") or "deepseek-v4-pro"),
             "xiaomi": str(cfg.get("xiaomi_default_model") or "mimo-v2.5-pro"),
+            "workbuddy": str(cfg.get("workbuddy_default_model") or "deepseek-v4.1-flash"),
             "ollama": str(cfg.get("ollama_default_model") or ""),
         }.get(provider, "")
 
@@ -313,6 +411,8 @@ def _get_llm_runtime(requested_model: str = "", requested_provider: str = "") ->
         "deepseek_api_key": str(cfg.get("deepseek_api_key") or ""),
         "xiaomi_base_url": str(cfg.get("xiaomi_base_url") or "https://api.xiaomimimo.com/v1"),
         "xiaomi_api_key": str(cfg.get("xiaomi_api_key") or ""),
+        "workbuddy_base_url": str(cfg.get("workbuddy_base_url") or "https://dsh.lumoxuan.cn/workbuddy-api/v1"),
+        "workbuddy_api_key": str(cfg.get("workbuddy_api_key") or ""),
         "xiaomi_relay_base_url": str(
             relay_config_base if hidden_relay_base is None else hidden_relay_base
         ).strip(),
@@ -324,6 +424,7 @@ def _get_llm_runtime(requested_model: str = "", requested_provider: str = "") ->
         "ollama_models": list(ollama_models),
         "deepseek_models": list(deepseek_models),
         "xiaomi_models": list(xiaomi_models),
+        "workbuddy_models": list(workbuddy_models),
         # Models the resolved provider may serve. Visitor-facing chat rotates
         # over this list instead of accepting a client-supplied model.
         "provider_models": list(provider_models),
@@ -565,6 +666,10 @@ def _contains_internal_tool_markup(value: str) -> bool:
     return bool(_INTERNAL_TOOL_MARKUP_RE.search(str(value or "")))
 
 
+class UnsafeModelOutputError(ValueError):
+    """Raised when model output contains internal tool or SQL markup."""
+
+
 def _visible_answer_fallback(question: str) -> str:
     if _detect_language(question) == "zh":
         return "本次回答包含了不应展示的内部调用信息，已被安全拦截。请您重试一次。"
@@ -591,7 +696,7 @@ def _sanitize_outbound_tool_text(value: str, *, is_error: bool = False) -> str:
 
 
 def _prune_chat_sessions_locked(now: float | None = None, preserve_chat_id: str = "") -> None:
-    """Lazily bound anonymous in-memory sessions; caller must hold _CHAT_LOCK."""
+    """Keep compatibility for tests and callers that inspect the legacy cache."""
     current_time = float(now if now is not None else time.time())
     ttl = max(60, int(_CHAT_SESSION_TTL_SECONDS))
     expired = [
@@ -602,7 +707,6 @@ def _prune_chat_sessions_locked(now: float | None = None, preserve_chat_id: str 
     ]
     for key in expired:
         _CHAT_SESSIONS.pop(key, None)
-
     max_entries = max(1, int(_CHAT_SESSION_MAX_ENTRIES))
     excess = len(_CHAT_SESSIONS) - max_entries
     if excess <= 0:
@@ -620,39 +724,19 @@ def _prune_chat_sessions_locked(now: float | None = None, preserve_chat_id: str 
 
 
 def _get_chat_session(chat_id: str):
-    with _CHAT_LOCK:
-        now = time.time()
-        _prune_chat_sessions_locked(now, preserve_chat_id=chat_id)
-        session = _CHAT_SESSIONS.setdefault(chat_id, {"messages": [], "updated_at": now})
-        session["updated_at"] = now
-        _prune_chat_sessions_locked(now, preserve_chat_id=chat_id)
-        return session
+    return runtime_get_session(chat_id)
 
 def _append_chat_message(chat_id: str, role: str, content: str, max_messages: int):
     bounded_content = str(content or "").strip()[:_CHAT_MESSAGE_MAX_CHARS]
     if not bounded_content:
         return
-    with _CHAT_LOCK:
-        now = time.time()
-        _prune_chat_sessions_locked(now, preserve_chat_id=chat_id)
-        session = _CHAT_SESSIONS.setdefault(chat_id, {"messages": [], "updated_at": now})
-        session["messages"].append({"role": role, "content": bounded_content})
-        if max_messages and len(session["messages"]) > max_messages:
-            session["messages"] = session["messages"][-max_messages:]
-        session["updated_at"] = now
-        _prune_chat_sessions_locked(now, preserve_chat_id=chat_id)
+    runtime_append_message(chat_id, role, bounded_content, max_messages)
 
 def _replace_chat_history(chat_id: str, history: list, max_messages: int):
     if not isinstance(history, list):
         return
     trimmed = history[-max_messages:] if max_messages else list(history)
-    with _CHAT_LOCK:
-        now = time.time()
-        _prune_chat_sessions_locked(now, preserve_chat_id=chat_id)
-        session = _CHAT_SESSIONS.setdefault(chat_id, {"messages": [], "updated_at": now})
-        session["messages"] = trimmed
-        session["updated_at"] = now
-        _prune_chat_sessions_locked(now, preserve_chat_id=chat_id)
+    runtime_replace_history(chat_id, trimmed, max_messages)
 
 def _normalize_client_history(items, max_messages: int) -> list:
     if not isinstance(items, list):
@@ -1097,6 +1181,64 @@ def _run_direct_answer(runtime: dict, system_prompt: str, session_messages: list
     return _llm_visible_once(runtime, messages, question, model=model)
 
 
+def _run_direct_answer_stream(
+    runtime: dict,
+    system_prompt: str,
+    session_messages: list,
+    style_prompt: str,
+    question: str,
+    model: str = "",
+):
+    """Yield true provider deltas while withholding a safety-sized tail.
+
+    The tail prevents a forbidden tool/SQL marker from being streamed before
+    the complete marker can be recognized. It is short enough that users still
+    receive progressive output rather than a fully buffered final answer.
+    """
+
+    extra_system = _direct_answer_prompt(_detect_language(question))
+    if style_prompt:
+        extra_system += "\n\nStyle:\n" + style_prompt
+    messages = _build_ollama_messages(session_messages, system_prompt, extra_system)
+    pending = ""
+    complete = ""
+    hold_chars = 160
+    emitted = False
+    try:
+        for chunk, done in _llm_stream(runtime, messages, model=model):
+            token = str(chunk or "")
+            pending += token
+            complete += token
+            if _contains_internal_tool_markup(complete):
+                raise UnsafeModelOutputError("unsafe provider output was blocked")
+            while len(pending) > hold_chars:
+                emit_chars = len(pending) - hold_chars
+                emitted = True
+                yield pending[:emit_chars]
+                pending = pending[emit_chars:]
+            if done:
+                break
+    except UnsafeModelOutputError:
+        raise
+    except Exception:
+        # A provider or relay may not support SSE even though the same request
+        # works in non-streaming mode. Only fall back before any user-visible
+        # delta has been emitted; partial streams must fail closed.
+        if emitted:
+            raise
+        answer = _llm_once(runtime, messages, model=model).strip()
+        if _contains_internal_tool_markup(answer):
+            raise UnsafeModelOutputError("unsafe provider output was blocked")
+        if not answer:
+            raise ValueError("provider returned no visible answer")
+        yield answer
+        return
+    if pending:
+        yield pending
+    if not complete.strip():
+        raise ValueError("provider returned no visible answer")
+
+
 def _default_clarification_question(question: str) -> str:
     if _detect_language(question) == "zh":
         return "请您再明确一点：您是希望我处理上一条回答、上一条问题，还是想让我继续检索新的 ENSURE 证据？"
@@ -1332,6 +1474,35 @@ def _deepseek_once(base: str, api_key: str, model: str, messages: list, timeout:
     return _openai_compatible_once(base, api_key, payload, timeout)
 
 
+def _workbuddy_stream(
+    base: str,
+    api_key: str,
+    model: str,
+    messages: list,
+    timeout: float,
+    runtime: dict | None = None,
+    deadline: float | None = None,
+):
+    if not api_key:
+        raise RuntimeError("WorkBuddy API key is not configured")
+    payload = {"model": model or "deepseek-v4.1-flash", "messages": messages, "stream": True}
+    yield from _openai_compatible_stream(base, api_key, payload, timeout, deadline=deadline)
+
+
+def _workbuddy_once(
+    base: str,
+    api_key: str,
+    model: str,
+    messages: list,
+    timeout: float,
+    runtime: dict | None = None,
+) -> str:
+    if not api_key:
+        raise RuntimeError("WorkBuddy API key is not configured")
+    payload = {"model": model or "deepseek-v4.1-flash", "messages": messages, "stream": False}
+    return _openai_compatible_once(base, api_key, payload, timeout)
+
+
 def _normalize_xiaomi_thinking_options(runtime: dict) -> dict:
     return {
         "thinking": {
@@ -1414,6 +1585,16 @@ def _is_transient_transport_error(exc: Exception) -> bool:
 
 
 def _official_xiaomi_can_fallback(exc: Exception) -> bool:
+    status_code = _provider_error_status(exc)
+    return (
+        _is_transient_transport_error(exc)
+        or isinstance(exc, LLMProtocolError)
+        or status_code in {402, 408, 409, 425, 429}
+        or (status_code is not None and status_code >= 500)
+    )
+
+
+def _workbuddy_can_fallback(exc: Exception) -> bool:
     status_code = _provider_error_status(exc)
     return (
         _is_transient_transport_error(exc)
@@ -1697,6 +1878,137 @@ def _xiaomi_stream_with_fallback(runtime: dict, messages: list, chosen_model: st
         stage = "deepseek"
 
 
+def _workbuddy_once_with_fallback(
+    runtime: dict,
+    messages: list,
+    chosen_model: str,
+    timeout: float,
+) -> str:
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    workbuddy_deadline = time.monotonic() + max(0.1, float(timeout)) * 0.8
+    try:
+        answer = _workbuddy_once(
+            str(runtime.get("workbuddy_base_url") or "https://dsh.lumoxuan.cn/workbuddy-api/v1"),
+            str(runtime.get("workbuddy_api_key") or ""),
+            chosen_model,
+            messages,
+            _stage_timeout(deadline, workbuddy_deadline),
+            runtime,
+        )
+        if not isinstance(answer, str) or not answer.strip():
+            raise LLMProtocolError("WorkBuddy returned empty completion content")
+        _record_provider_execution(runtime, "workbuddy", "workbuddy")
+        return answer
+    except Exception as workbuddy_error:
+        if not _workbuddy_can_fallback(workbuddy_error):
+            raise
+        last_error = workbuddy_error
+
+    fallback_runtime = _deepseek_fallback_runtime(runtime)
+    fallback_key = str(fallback_runtime.get("deepseek_api_key") or "").strip()
+    if not fallback_key:
+        raise last_error
+    fallback_reason = _provider_error_reason(last_error)
+    current_app.logger.warning(
+        "WorkBuddy request failed (%s); trying configured DeepSeek fallback",
+        fallback_reason,
+    )
+    answer = _deepseek_once(
+        str(fallback_runtime.get("deepseek_base_url") or "https://api.deepseek.com"),
+        fallback_key,
+        str(fallback_runtime.get("model") or "deepseek-v4-pro"),
+        messages,
+        _stage_timeout(deadline, deadline),
+        fallback_runtime,
+    )
+    if not isinstance(answer, str) or not answer.strip():
+        raise LLMProtocolError("DeepSeek fallback returned empty completion content")
+    runtime["_provider_fallback"] = {
+        "from_provider": "workbuddy",
+        "to_provider": "deepseek",
+        "reason": fallback_reason,
+    }
+    _record_provider_execution(runtime, "workbuddy", "deepseek")
+    return answer
+
+
+def _workbuddy_stream_with_fallback(runtime: dict, messages: list, chosen_model: str, timeout: float):
+    started = time.monotonic()
+    deadline = started + max(0.1, float(timeout))
+    workbuddy_deadline = started + max(0.1, float(timeout)) * 0.8
+    stage = "workbuddy"
+    fallback_runtime = None
+    fallback_reason = "provider_error"
+    last_error = None
+
+    while True:
+        emitted = False
+        stream = None
+        try:
+            if stage == "workbuddy":
+                attempt_deadline = min(deadline, workbuddy_deadline)
+                stream = _workbuddy_stream(
+                    str(runtime.get("workbuddy_base_url") or "https://dsh.lumoxuan.cn/workbuddy-api/v1"),
+                    str(runtime.get("workbuddy_api_key") or ""),
+                    chosen_model,
+                    messages,
+                    _stage_timeout(deadline, workbuddy_deadline),
+                    runtime,
+                    deadline=attempt_deadline,
+                )
+            else:
+                attempt_deadline = deadline
+                stream = _deepseek_stream(
+                    str(fallback_runtime.get("deepseek_base_url") or "https://api.deepseek.com"),
+                    str(fallback_runtime.get("deepseek_api_key") or ""),
+                    str(fallback_runtime.get("model") or "deepseek-v4-pro"),
+                    messages,
+                    _stage_timeout(deadline, deadline),
+                    fallback_runtime,
+                    deadline=attempt_deadline,
+                )
+            for content, done in stream:
+                if time.monotonic() >= attempt_deadline:
+                    raise requests.Timeout("provider stream stage deadline exhausted")
+                if content:
+                    emitted = True
+                    _record_provider_execution(runtime, "workbuddy", stage)
+                    if stage == "deepseek":
+                        runtime["_provider_fallback"] = {
+                            "from_provider": "workbuddy",
+                            "to_provider": "deepseek",
+                            "reason": fallback_reason,
+                        }
+                if done and not emitted:
+                    raise LLMProtocolError("provider stream finished without content")
+                yield content, done
+                if done:
+                    return
+            raise LLMProtocolError("provider stream closed before completion")
+        except Exception as exc:
+            if emitted:
+                raise
+            last_error = exc
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
+
+        if stage != "workbuddy":
+            raise last_error
+        if not _workbuddy_can_fallback(last_error):
+            raise last_error
+        fallback_runtime = _deepseek_fallback_runtime(runtime)
+        if not str(fallback_runtime.get("deepseek_api_key") or "").strip():
+            raise last_error
+        fallback_reason = _provider_error_reason(last_error)
+        current_app.logger.warning(
+            "WorkBuddy stream failed (%s) before output; trying configured DeepSeek fallback",
+            fallback_reason,
+        )
+        stage = "deepseek"
+
+
 def _direct_stream_with_metadata(runtime: dict, logical_provider: str, endpoint: str, stream):
     try:
         for content, done in stream:
@@ -1710,6 +2022,7 @@ def _direct_stream_with_metadata(runtime: dict, logical_provider: str, endpoint:
 
 
 def _llm_stream(runtime: dict, messages: list, model: str = ""):
+    consume_model_call()
     provider = str(runtime.get("provider") or "deepseek")
     chosen_model = str(model or runtime.get("model") or "").strip()
     timeout = float(runtime.get("timeout") or 120)
@@ -1726,6 +2039,8 @@ def _llm_stream(runtime: dict, messages: list, model: str = ""):
         return _direct_stream_with_metadata(runtime, "deepseek", "deepseek", stream)
     if provider == "xiaomi":
         return _xiaomi_stream_with_fallback(runtime, messages, chosen_model, timeout)
+    if provider == "workbuddy":
+        return _workbuddy_stream_with_fallback(runtime, messages, chosen_model, timeout)
     stream = _ollama_stream(
         str(runtime.get("ollama_base_url") or ""),
         chosen_model,
@@ -1736,6 +2051,7 @@ def _llm_stream(runtime: dict, messages: list, model: str = ""):
 
 
 def _llm_once(runtime: dict, messages: list, model: str = "", timeout: float | None = None) -> str:
+    consume_model_call()
     provider = str(runtime.get("provider") or "deepseek")
     chosen_model = str(model or runtime.get("model") or "").strip()
     timeout_value = float(timeout if timeout is not None else (runtime.get("timeout") or 120))
@@ -1753,6 +2069,8 @@ def _llm_once(runtime: dict, messages: list, model: str = "", timeout: float | N
         return answer
     if provider == "xiaomi":
         return _xiaomi_once_with_fallback(runtime, messages, chosen_model, timeout_value)
+    if provider == "workbuddy":
+        return _workbuddy_once_with_fallback(runtime, messages, chosen_model, timeout_value)
     answer = _ollama_once(
         str(runtime.get("ollama_base_url") or ""),
         chosen_model,
@@ -1767,7 +2085,7 @@ def _provider_fallback_metadata(runtime: dict) -> dict | None:
     value = (runtime or {}).get("_provider_fallback")
     if not isinstance(value, dict):
         return None
-    allowed_providers = {"xiaomi", "deepseek", "ollama"}
+    allowed_providers = {"xiaomi", "deepseek", "workbuddy", "ollama"}
     from_provider = str(value.get("from_provider") or "").strip().lower()
     to_provider = str(value.get("to_provider") or "").strip().lower()
     reason = str(value.get("reason") or "provider_error").strip().lower()
@@ -1788,11 +2106,12 @@ def _provider_execution_metadata(runtime: dict) -> dict | None:
         return None
     logical_provider = str(value.get("logical_provider") or "").strip().lower()
     final_endpoint = str(value.get("final_endpoint") or "").strip().lower()
-    if logical_provider not in {"xiaomi", "deepseek", "ollama"}:
+    if logical_provider not in {"xiaomi", "deepseek", "workbuddy", "ollama"}:
         return None
     allowed_endpoints = {
         "xiaomi": {"xiaomi_official", "xiaomi_relay", "deepseek"},
         "deepseek": {"deepseek"},
+        "workbuddy": {"workbuddy", "deepseek"},
         "ollama": {"ollama"},
     }
     if final_endpoint not in allowed_endpoints[logical_provider]:
@@ -1973,25 +2292,36 @@ def _iter_doc_chunks(docs_dir: str, max_chunks: int, chunk_size: int, overlap: i
     return items
 
 def _load_embedding_index(path: str):
-    global _EMBED_INDEX, _EMBED_INDEX_MTIME
+    global _EMBED_INDEX, _EMBED_INDEX_MTIME, _EMBED_INDEX_META
     if not path or not os.path.exists(path):
+        with _EMBED_LOCK:
+            _EMBED_INDEX = []
+            _EMBED_INDEX_MTIME = 0.0
+            _EMBED_INDEX_META = {}
         return []
     mtime = os.path.getmtime(path)
     with _EMBED_LOCK:
         if _EMBED_INDEX and _EMBED_INDEX_MTIME == mtime:
             return _EMBED_INDEX
         items = []
+        metadata = {}
         with open(path, "r", encoding="utf-8") as handle:
             for line in handle:
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    items.append(json.loads(line))
+                    record = json.loads(line)
                 except Exception:
                     continue
+                if isinstance(record, dict) and record.get("_meta"):
+                    metadata = record
+                    continue
+                if isinstance(record, dict) and isinstance(record.get("embedding"), list):
+                    items.append(record)
         _EMBED_INDEX = items
         _EMBED_INDEX_MTIME = mtime
+        _EMBED_INDEX_META = metadata
         return items
 
 def _build_embedding_index(base: str, model: str, timeout: float):
@@ -2011,123 +2341,241 @@ def _build_embedding_index(base: str, model: str, timeout: float):
         return []
     os.makedirs(os.path.dirname(index_path), exist_ok=True)
 
-    rag_tables = current_app.config.get("RAG_TABLES") or ""
-    if rag_tables:
-        tables = [t.strip() for t in rag_tables.split(",") if t.strip()]
-    else:
-        tables = list(EXPORT_TABLES)
-
-    written = 0
+    index_version = str(current_app.config.get("EMBEDDING_INDEX_VERSION") or "2")
+    failures = 0
     items = []
+    started_at = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+
+    # Documentation is deliberately indexed first. It is small, stable, and
+    # directly answers usage/method questions; large record tables must not
+    # starve these chunks out of the budget.
+    doc_chunks = _iter_doc_chunks(
+        docs_dir,
+        docs_max_chunks,
+        docs_chunk_size,
+        docs_chunk_overlap,
+    )
+    for chunk in doc_chunks:
+        if len(items) >= max_rows:
+            break
+        try:
+            emb = _ollama_embed(base, model, chunk["text"], timeout)
+        except Exception:
+            failures += 1
+            continue
+        items.append(
+            {
+                "type": "doc",
+                "source": chunk["source"],
+                "text": _compact_value(chunk["text"], 700),
+                "search_text": str(chunk["text"])[:1200],
+                "embedding": emb,
+            }
+        )
+
+    # Ordered by expected semantic value. Deliberately exclude the 169k-row
+    # trna_records table from dense indexing; it remains available through SQL,
+    # full-text, exact-ID, and count tools.
+    curated_tables = [
+        "Engineered_sup_tRNA",
+        "pmid_article_info_extended",
+        "nonsense_sup_rna",
+        "frameshift_sup_trna",
+        "coding_variation_cancer",
+        "coding_variation_genetic_disease",
+        "function_and_modification",
+        "aars_recognition",
+        "ef_tu",
+        "trna_ribosome_interactions",
+        "genomes",
+    ]
     try:
         with db.engine.connect() as conn:
-            for table in tables:
+            for table in curated_tables:
+                if len(items) >= max_rows:
+                    break
                 cols, col_names = _get_table_columns(table)
                 if not col_names:
                     continue
-                limit = min(per_table, max_rows - written)
+                limit = min(per_table, max_rows - len(items))
                 if limit <= 0:
                     break
                 sql = text(f"SELECT * FROM `{table}` LIMIT {int(limit)}")
                 try:
                     rows = conn.execute(sql).fetchall()
                 except Exception:
+                    failures += 1
                     continue
                 for row in rows:
-                    fields = _pick_row_fields(row, col_names, 10, 300)
+                    if len(items) >= max_rows:
+                        break
+                    fields = _pick_row_fields(row, col_names, 12, 500)
                     if not fields:
                         continue
-                    text_parts = [f"{k}: {v}" for k, v in fields]
+                    text_parts = [f"{key}: {value}" for key, value in fields]
                     text_value = f"table: {table}\n" + "\n".join(text_parts)
                     try:
                         emb = _ollama_embed(base, model, text_value, timeout)
                     except Exception:
+                        failures += 1
                         continue
-                    record = {
-                        "type": "row",
-                        "table": table,
-                        "fields": fields,
-                        "embedding": emb,
-                    }
-                    items.append(record)
-                    written += 1
-                    if written >= max_rows:
-                        break
-                if written >= max_rows:
-                    break
+                    items.append(
+                        {
+                            "type": "row",
+                            "table": table,
+                            "fields": fields,
+                            "search_text": text_value[:2400],
+                            "embedding": emb,
+                        }
+                    )
     except Exception:
-        pass
+        failures += 1
 
-    if written < max_rows:
-        doc_chunks = _iter_doc_chunks(
-            docs_dir,
-            docs_max_chunks,
-            docs_chunk_size,
-            docs_chunk_overlap,
+    if not items:
+        raise RuntimeError(
+            "embedding index build produced no vectors; check the Ollama embedding endpoint and model"
         )
-        for chunk in doc_chunks:
-            if written >= max_rows:
-                break
-            try:
-                emb = _ollama_embed(base, model, chunk["text"], timeout)
-            except Exception:
-                continue
-            record = {
-                "type": "doc",
-                "source": chunk["source"],
-                "text": _compact_value(chunk["text"], 400),
-                "embedding": emb,
-            }
-            items.append(record)
-            written += 1
+
+    canonical = "".join(
+        json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n" for item in items
+    )
+    content_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    metadata = {
+        "_meta": True,
+        "index_version": index_version,
+        "model": model,
+        "built_at": started_at,
+        "entry_count": len(items),
+        "failed_embeddings": failures,
+        "content_sha256": content_hash,
+        "curated_tables": curated_tables,
+    }
 
     with open(index_path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(metadata, ensure_ascii=False) + "\n")
         for item in items:
             handle.write(json.dumps(item, ensure_ascii=False) + "\n")
 
     with _EMBED_LOCK:
+        global _EMBED_INDEX_META
         _EMBED_INDEX[:] = items
         _EMBED_INDEX_MTIME = os.path.getmtime(index_path)
+        _EMBED_INDEX_META = metadata
     return items
 
-def _semantic_retrieve(question: str):
+def _lexical_overlap_score(question: str, candidate: str) -> float:
+    query_terms = {
+        term.lower()
+        for term in re.findall(r"[A-Za-z0-9_]{3,}|[\u4e00-\u9fff]{2,}", question or "")
+    }
+    if not query_terms:
+        return 0.0
+    haystack = str(candidate or "").lower()
+    matched = sum(1 for term in query_terms if term in haystack)
+    return matched / max(1, len(query_terms))
+
+
+def _semantic_retrieve_with_status(question: str):
     enable, model, index_path, auto_build, _, _, _, _, _, _ = _get_embedding_config()
     if not enable:
-        return "", ""
+        return "", "", {
+            "status": "disabled",
+            "degraded": True,
+            "message": "Semantic retrieval is disabled; deterministic SQL and full-text retrieval remain active.",
+        }
     base, _, timeout, _, _ = _get_ollama_config()
 
+    if not index_path or not os.path.exists(index_path):
+        if not auto_build:
+            return "", "", {
+                "status": "index_missing",
+                "degraded": True,
+                "message": "The semantic index is not built; deterministic SQL and full-text retrieval remain active.",
+            }
     index = _load_embedding_index(index_path)
     if not index and auto_build:
-        index = _build_embedding_index(base, model, timeout)
+        try:
+            index = _build_embedding_index(base, model, timeout)
+        except Exception:
+            return "", "", {
+                "status": "build_failed",
+                "degraded": True,
+                "message": "Semantic index construction failed; deterministic retrieval remains active.",
+            }
     if not index:
-        return "", ""
+        return "", "", {
+            "status": "index_empty",
+            "degraded": True,
+            "message": "The semantic index contains no vectors; deterministic retrieval remains active.",
+        }
+
+    meta_model = str((_EMBED_INDEX_META or {}).get("model") or "")
+    if meta_model and meta_model != model:
+        return "", "", {
+            "status": "index_model_mismatch",
+            "degraded": True,
+            "message": "The semantic index was built with a different embedding model; deterministic retrieval remains active.",
+        }
 
     qtext = _normalize_query_text(question, 200)
     if not qtext:
-        return "", ""
+        return "", "", {
+            "status": "empty_query",
+            "degraded": False,
+            "message": "No semantic query text was available.",
+        }
 
     try:
         qvec = _ollama_embed(base, model, qtext, timeout)
     except Exception:
-        return "", ""
+        return "", "", {
+            "status": "embedding_unavailable",
+            "degraded": True,
+            "message": "The embedding service is unavailable; deterministic SQL and full-text retrieval remain active.",
+        }
 
     scored = []
     for item in index:
         sim = _cosine_similarity(qvec, item.get("embedding") or [])
-        scored.append((sim, item))
-    scored.sort(key=lambda x: x[0], reverse=True)
+        lexical = _lexical_overlap_score(
+            qtext,
+            str(item.get("search_text") or item.get("text") or "") + " " + json.dumps(item.get("fields") or [], ensure_ascii=False),
+        )
+        hybrid = (0.88 * float(sim)) + (0.12 * lexical)
+        scored.append((hybrid, float(sim), lexical, item))
+    scored.sort(key=lambda value: value[0], reverse=True)
+
+    # Reciprocal-rank fusion keeps document and table channels from one
+    # modality dominating solely because it has more index entries.
+    rrf_k = max(1, int(current_app.config.get("EMBEDDING_HYBRID_RRF_K") or 60))
+    channel_items = {
+        "doc": [entry for entry in scored if entry[3].get("type") == "doc"],
+        "row": [entry for entry in scored if entry[3].get("type") != "doc"],
+    }
+    fused = []
+    for channel, entries in channel_items.items():
+        for rank, entry in enumerate(entries[:50], 1):
+            hybrid, sim, lexical, item = entry
+            rrf = 1.0 / (rrf_k + rank)
+            channel_weight = 1.05 if channel == "doc" else 1.0
+            fused.append((hybrid + channel_weight * rrf, sim, lexical, item))
+    fused.sort(key=lambda value: value[0], reverse=True)
 
     max_results = int(current_app.config.get("RAG_MAX_RESULTS") or 6)
-    top_items = [it for _, it in scored[:max_results] if _ > 0]
+    top_items = [entry for entry in fused[:max_results] if entry[1] > 0 or entry[2] > 0]
     if not top_items:
-        return "", ""
+        return "", "", {
+            "status": "no_match",
+            "degraded": False,
+            "message": "Semantic retrieval returned no sufficiently related evidence.",
+        }
 
     context_lines = []
     evidence_lines = []
-    for idx, item in enumerate(top_items, 1):
+    for idx, (_, _, _, item) in enumerate(top_items, 1):
         if item.get("type") == "doc":
             source = item.get("source") or "docs"
-            snippet = item.get("text") or ""
+            snippet = item.get("text") or item.get("search_text") or ""
             context_lines.append(f"[{idx}] doc: {source}; {snippet}")
             evidence_lines.append(f"{idx}. Doc `{source}` — {snippet}")
         else:
@@ -2143,6 +2591,17 @@ def _semantic_retrieve(question: str):
 
     context = "Retrieved records (semantic match):\n" + "\n".join(context_lines)
     evidence = "\n".join(evidence_lines)
+    return context, evidence, {
+        "status": "ok",
+        "degraded": False,
+        "message": "Semantic retrieval completed with hybrid document/table ranking.",
+        "result_count": len(top_items),
+        "index_version": (_EMBED_INDEX_META or {}).get("index_version"),
+    }
+
+
+def _semantic_retrieve(question: str):
+    context, evidence, _ = _semantic_retrieve_with_status(question)
     return context, evidence
 
 def _normalize_query_text(text: str, max_len: int = 200) -> str:
@@ -3452,6 +3911,7 @@ def _tool_router_prompt() -> str:
         "Available tools:\n"
         "- current_time: get the current date/time. params: {timezone?}\n"
         "- tables_list: list database tables.\n"
+        "- table_count: return the exact COUNT(*) for one public database table. params: {table}\n"
         "- table_info: get table schema. params: {table}\n"
         "- table_rows: query rows. params: {table, page, page_size, search_text, search_column, "
         "sort_by, sort_order, case_insensitive, use_fulltext, fulltext_index, filters}\n"
@@ -3483,6 +3943,7 @@ def _tool_plan_prompt(max_steps: int) -> str:
         "Available tools:\n"
         "- current_time (params: {timezone?})\n"
         "- tables_list\n"
+        "- table_count (params: {table})\n"
         "- table_info (params: {table})\n"
         "- table_rows (params: {table, page, page_size, search_text, search_column, sort_by, sort_order, case_insensitive, use_fulltext, fulltext_index, filters})\n"
         "- table_stats (params: {table, stats, search_text, search_column, case_insensitive})\n"
@@ -3501,6 +3962,7 @@ def _tool_plan_prompt(max_steps: int) -> str:
         "Guidelines:\n"
         "- For questions about current time/date/day, include current_time.\n"
         "- If question mentions ENSURE IDs -> include ensure_lookup.\n"
+        "- For exact row-count questions about a named public table, include table_count with that canonical table.\n"
         "- If question asks for counts + methods + examples -> include table_info, table_stats, table_rows.\n"
         "- For papers: if a PMID column likely exists, use table_stats distinct_count; for latest papers or literature queries, include pubmed_search.\n"
         "- For examples: use table_rows with small page_size (3-5).\n"
@@ -3548,11 +4010,10 @@ def _sanitize_tool_plan(plan: list, max_steps: int) -> list:
             params = {}
         else:
             params = dict(params)
-        if tool in {"table_info", "table_rows", "table_stats"}:
-            table = _normalize_table_name(
-                params.get("table") or params.get("table_name") or params.get("dataset")
-            )
-            if not table:
+        if tool in {"table_count", "table_info", "table_rows", "table_stats"}:
+            raw_table = params.get("table") or params.get("table_name") or params.get("dataset")
+            table = _normalize_public_table_name(raw_table)
+            if not table or table not in _AI_PUBLIC_TABLES:
                 continue
             params["table"] = table
             params.pop("table_name", None)
@@ -3571,6 +4032,30 @@ def _sanitize_tool_plan(plan: list, max_steps: int) -> list:
                 pmids = [p for p in pmids.replace(";", ",").split(",") if p.strip()]
             if not query and not pmids:
                 continue
+            if pmids:
+                params["pmids"] = pmids
+        if tool == "pubmed_fetch" and isinstance(params.get("pmids"), str):
+            params["pmids"] = [
+                item.strip()
+                for item in params["pmids"].replace(";", ",").split(",")
+                if item.strip()
+            ]
+        if tool in {"ensure_lookup", "search_alignment"} and params.get("tables"):
+            raw_tables = params.get("tables")
+            if isinstance(raw_tables, str):
+                raw_tables = [item.strip() for item in raw_tables.split(",") if item.strip()]
+            normalized_tables = []
+            for raw_table in raw_tables or []:
+                normalized_table = _normalize_public_table_name(raw_table)
+                if normalized_table in _AI_PUBLIC_TABLES:
+                    normalized_tables.append(normalized_table)
+            if not normalized_tables:
+                continue
+            params["tables"] = list(dict.fromkeys(normalized_tables))
+        try:
+            params = validate_tool_params(tool, params)
+        except ToolContractError:
+            continue
         try:
             signature = json.dumps({"tool": tool, "params": params}, ensure_ascii=False, sort_keys=True)
         except Exception:
@@ -4054,6 +4539,18 @@ def _augment_plan_with_heuristics(plan: list, question: str, max_steps: int) -> 
         params = {"timezone": timezone_name} if timezone_name else {}
         plan.insert(0, {"tool": "current_time", "params": params})
         tools_in_plan.add("current_time")
+    count_targets = _resolve_count_target_tables(question)
+    if count_targets and "table_count" not in tools_in_plan:
+        plan = [
+            item
+            for item in plan
+            if not isinstance(item, dict) or item.get("tool") != "table_count"
+        ]
+        plan = [
+            {"tool": "table_count", "params": {"table": table}}
+            for table in reversed(count_targets)
+        ] + plan
+        tools_in_plan.add("table_count")
     path_hints = _extract_repo_path_hints(question or "")
     if path_hints and "repo_file" not in tools_in_plan:
         resolved = _resolve_repo_path_hint(path_hints[0])
@@ -4542,6 +5039,8 @@ def _tool_summary(name: str, result: dict) -> str:
         return f"timezone={result.get('timezone')}, datetime={result.get('datetime')}"
     if name == "table_rows":
         return f"table={result.get('table')}, total={result.get('total')}, rows_shown={len(result.get('rows') or [])}"
+    if name == "table_count":
+        return f"table={result.get('table')}, total={result.get('total')}"
     if name == "table_info":
         cols = result.get("columns") or []
         return f"table={result.get('table')}, columns={len(cols)}"
@@ -4584,6 +5083,8 @@ def _format_tool_context(name: str, result: dict, max_chars: int) -> str:
             f"{result.get('datetime')} ({result.get('weekday_en')}, UTC{result.get('utc_offset')})"
         )
         return payload
+    if name == "table_count":
+        return f"Exact live row count for table `{result.get('table')}`: {result.get('total')}"
     if name == "repo_search":
         query = str(result.get("query") or "")
         hits = result.get("hits") or []
@@ -4677,6 +5178,9 @@ def _heuristic_tool_call(question: str):
         timezone_name = _extract_time_timezone(q)
         params = {"timezone": timezone_name} if timezone_name else {}
         return {"tool": "current_time", "params": params}
+    count_target = _resolve_count_target_table(q)
+    if count_target:
+        return {"tool": "table_count", "params": {"table": count_target}}
     path_hints = _extract_repo_path_hints(q)
     if path_hints:
         resolved = _resolve_repo_path_hint(path_hints[0])
@@ -4701,13 +5205,30 @@ def _heuristic_tool_call(question: str):
     return None
 
 def _execute_tool(name: str, params: dict):
-    params = params or {}
+    params = dict(params or {})
+    if name in {"table_count", "table_info", "table_rows", "table_stats"}:
+        raw_table = params.get("table")
+        normalized_table = _normalize_public_table_name(raw_table)
+        if not normalized_table:
+            if name == "table_count":
+                return _error_result("table must be one of the public count tables", 400)
+            return _error_result("table must be one of the public AI tables", 400)
+        if name != "table_count" and normalized_table not in _AI_PUBLIC_TABLES:
+            return _error_result("table must be one of the public AI tables", 400)
+        params["table"] = normalized_table
+    try:
+        params = validate_tool_params(name, params)
+    except ToolContractError:
+        return _error_result("tool parameters were rejected by the public contract", 400)
     if name == "current_time":
         return _current_time_tool(params)
     if name == "tables_list":
         insp = db.inspect(db.engine)
-        tables = [t for t in insp.get_table_names() if t not in {"alembic_version", "table_meta"}]
+        existing = set(insp.get_table_names())
+        tables = [table for table in PUBLIC_COUNT_TABLES if table in existing]
         return {"tables": tables}
+    if name == "table_count":
+        return _query_table_count(params)
     if name == "table_info":
         table = params.get("table")
         return _query_table_info(table)
@@ -4796,22 +5317,35 @@ def _run_tool_pipeline(question: str, rag_context: str, trace_sink: list | None 
     enable, max_steps, _, _, max_chars = _get_tool_router_config()
     if not enable:
         return "", "", {}, {}, 0, max_steps, max_chars, trace_sink or []
-
-    # 1) Plan tools (LLM planner)
-    plan = _plan_tools(question, rag_context, max_steps)
-    plan = _augment_plan_with_heuristics(plan, question, max_steps)
-
-    # 2) Execute planned tools
-    tool_context, tool_evidence, signals, cache, steps_used = _execute_tool_plan(plan, max_chars, trace_sink=trace_sink)
-
-    # 3) Evidence gate: add missing steps for examples/methods/papers/pubmed
-    extra_context, extra_evidence = _evidence_gate(
-        question, signals, cache, steps_used, max_steps, max_chars, trace_sink=trace_sink
+    result = _orchestrate_retrieval(
+        question,
+        rag_context,
+        "",
+        {
+            "workflow_enable": True,
+            "max_retrieval_rounds": 1,
+            "max_total_tool_steps": max_steps,
+            "max_tool_steps_per_round": max_steps,
+            "retrieval_judge_enable": False,
+            "stop_on_no_new_evidence": True,
+            "stop_on_repeated_plan": True,
+            "allow_pubmed_deepen": True,
+            "allow_table_deepen": True,
+            "allow_doc_deepen": True,
+        },
     )
-
-    merged_context = "\n\n".join([c for c in [tool_context, extra_context] if c]).strip()
-    merged_evidence = "\n".join([e for e in [tool_evidence, extra_evidence] if e]).strip()
-    return merged_context, merged_evidence, cache, signals, steps_used, max_steps, max_chars, trace_sink or []
+    sink = trace_sink if isinstance(trace_sink, list) else []
+    sink.extend(result.get("tool_trace") or [])
+    return (
+        result.get("context") or "",
+        result.get("evidence") or "",
+        result.get("cache") or {},
+        result.get("signals") or _fresh_tool_signals(),
+        len(result.get("tool_trace") or []),
+        max_steps,
+        max_chars,
+        sink,
+    )
 
 
 def _fresh_tool_signals() -> dict:
@@ -4915,6 +5449,7 @@ def _retrieval_judge_prompt(max_steps: int) -> str:
         "- Prefer the smallest next lookup that would improve coverage.\n"
         "- If the evidence already supports the question, set enough=true and tool_calls=[].\n"
         "- If more retrieval would likely repeat existing evidence, set stop=true.\n"
+        "- For exact counts, use table_count with one canonical public table name.\n"
         "- For table_info, table_rows, and table_stats, always include params.table using a concrete known canonical table name.\n"
         "- Never output table_info, table_rows, or table_stats without params.table.\n"
         "- Do not invent unsupported facts, PMIDs, or filenames.\n"
@@ -5046,7 +5581,12 @@ def _stream_text_chunks(text: str, chunk_size: int = 180):
         yield payload[idx: idx + chunk_size]
 
 
-def _orchestrate_retrieval(question: str, rag_context: str, rag_evidence: str, workflow: dict, emit=None) -> dict:
+def _iter_orchestrate_retrieval(
+    question: str,
+    rag_context: str,
+    rag_evidence: str,
+    workflow: dict,
+):
     _, _, _, _, max_chars = _get_tool_router_config()
     cache = {}
     signals = _fresh_tool_signals()
@@ -5072,16 +5612,18 @@ def _orchestrate_retrieval(question: str, rag_context: str, rag_evidence: str, w
         budget_left = max_total_steps - total_used
         if budget_left <= 0:
             stop_reason = "max_total_tool_steps_reached"
+            yield {
+                "type": "status",
+                "status": "Retrieval limit reached",
+                "detail": "The workflow reached the configured total tool-step limit and will answer with the current evidence.",
+            }
             break
         round_budget = min(per_round_steps, budget_left)
-        if callable(emit):
-            emit(
-                {
-                    "type": "status",
-                    "status": "Searching ENSURE data" if round_number == 1 else "Deepening evidence",
-                    "detail": f"Round {round_number} of {max_rounds}: retrieving database, document, and literature evidence.",
-                }
-            )
+        yield {
+            "type": "status",
+            "status": "Searching ENSURE data" if round_number == 1 else "Deepening evidence",
+            "detail": f"Round {round_number} of {max_rounds}: retrieving database, document, and literature evidence.",
+        }
 
         round_cache_before = len(cache)
         round_trace_before = len(tool_trace)
@@ -5100,14 +5642,11 @@ def _orchestrate_retrieval(question: str, rag_context: str, rag_evidence: str, w
 
         round_trace = tool_trace[round_trace_before:]
         for trace in round_trace:
-            if callable(emit):
-                emit(
-                    {
-                        "type": "tool",
-                        "tool": _sanitize_outbound_tool_text(trace.get("tool") or "tool") or "tool",
-                        "summary": _sanitize_outbound_tool_text(trace.get("summary") or ""),
-                    }
-                )
+            yield {
+                "type": "tool",
+                "tool": _sanitize_outbound_tool_text(trace.get("tool") or "tool") or "tool",
+                "summary": _sanitize_outbound_tool_text(trace.get("summary") or ""),
+            }
 
         current_context, current_evidence, _, _ = _compose_cached_context_and_evidence(
             rag_context,
@@ -5133,30 +5672,46 @@ def _orchestrate_retrieval(question: str, rag_context: str, rag_evidence: str, w
             break
         if round_number > 1 and workflow.get("stop_on_no_new_evidence", True) and new_cache_keys <= 0:
             stop_reason = "no_new_evidence"
+            yield {
+                "type": "status",
+                "status": "Stopping retrieval",
+                "detail": "The last retrieval pass did not add new evidence, so the assistant will finalize the answer now.",
+            }
             break
         if not judge_enabled:
             stop_reason = "judge_disabled"
             break
 
-        if callable(emit):
-            emit(
-                {
-                    "type": "status",
-                    "status": "Reviewing evidence",
-                    "detail": f"Round {round_number}: judging whether the current evidence is sufficient or needs another retrieval pass.",
-                }
-            )
+        yield {
+            "type": "status",
+            "status": "Reviewing evidence",
+            "detail": f"Round {round_number}: judging whether the current evidence is sufficient or needs another retrieval pass.",
+        }
         judge = _judge_retrieval(question, current_context, current_evidence, workflow, trace=tool_trace)
         rounds[-1]["judge"] = judge
+        yield _judge_event_payload(judge, judge_threshold)
         coverage_score = judge.get("coverage_score")
         enough = bool(judge.get("enough"))
         if coverage_score is not None:
             enough = enough or float(coverage_score) >= judge_threshold
         if enough:
             stop_reason = "judge_enough"
+            yield {
+                "type": "status",
+                "status": "Evidence ready",
+                "detail": "The retrieval judge determined that the current evidence is sufficient.",
+            }
             break
         if judge.get("stop"):
             stop_reason = judge.get("stop_reason") or "judge_stop"
+            yield {
+                "type": "status",
+                "status": "Stopping retrieval",
+                "detail": str(
+                    judge.get("stop_reason")
+                    or "The retrieval judge stopped further deepening and will answer with the current evidence."
+                ),
+            }
             break
 
         next_plan = _filter_tool_calls_for_workflow(judge.get("tool_calls") or [], workflow, round_budget)
@@ -5169,9 +5724,19 @@ def _orchestrate_retrieval(question: str, rag_context: str, rag_evidence: str, w
         next_sig = _plan_signature(next_plan)
         if not next_plan:
             stop_reason = "judge_no_followup_plan"
+            yield {
+                "type": "status",
+                "status": "Stopping retrieval",
+                "detail": "No safe follow-up retrieval plan was produced, so the assistant will answer with the current evidence.",
+            }
             break
         if workflow.get("stop_on_repeated_plan", True) and next_sig and next_sig == last_plan_sig:
             stop_reason = "repeated_plan"
+            yield {
+                "type": "status",
+                "status": "Stopping retrieval",
+                "detail": "The next retrieval plan repeated the previous one, so the assistant will finalize the answer now.",
+            }
             break
         last_plan_sig = next_sig
 
@@ -5191,6 +5756,26 @@ def _orchestrate_retrieval(question: str, rag_context: str, rag_evidence: str, w
         "stop_reason": stop_reason,
     }
 
+
+def _orchestrate_retrieval(
+    question: str,
+    rag_context: str,
+    rag_evidence: str,
+    workflow: dict,
+    emit=None,
+) -> dict:
+    """Compatibility wrapper around the single retrieval-orchestration engine."""
+
+    generator = _iter_orchestrate_retrieval(question, rag_context, rag_evidence, workflow)
+    while True:
+        try:
+            event = next(generator)
+        except StopIteration as stop:
+            return stop.value or {}
+        if callable(emit):
+            emit(event)
+
+
 def _count_table_rows(conn, table: str) -> int:
     sql = text(f"SELECT COUNT(*) FROM `{table}`")
     try:
@@ -5201,6 +5786,25 @@ def _count_table_rows(conn, table: str) -> int:
 def _rag_count(question: str):
     if not _is_count_question(question):
         return "", ""
+
+    count_targets = _resolve_count_target_tables(question)
+    if count_targets:
+        counts = {}
+        with db.engine.connect() as conn:
+            for table in count_targets:
+                counts[table] = _count_table_rows(conn, table)
+        context_lines = [
+            f"Exact live row count for `{table}` = {count}"
+            for table, count in counts.items()
+        ]
+        evidence_lines = [
+            f"Table `{table}` exact COUNT(*) = {count}"
+            for table, count in counts.items()
+        ]
+        return (
+            "Live counts from ENSURE database tables:\n" + "\n".join(context_lines),
+            "\n".join(evidence_lines),
+        )
 
     q = str(question or "").lower()
     targets = []
@@ -5375,17 +5979,52 @@ def _pick_row_fields(row, columns: list, max_fields: int, max_len: int):
 
     return [(k, _compact_value(v, max_len)) for k, v in picked]
 
-def _rag_retrieve(question: str):
+def _rag_retrieve(question: str, include_status: bool = False):
+    retrieval_status = {
+        "status": "not_run",
+        "degraded": False,
+        "message": "",
+        "deterministic_channels": [],
+        "semantic": {},
+    }
+
+    def finish(context_value: str, evidence_value: str):
+        if include_status:
+            return context_value, evidence_value, retrieval_status
+        return context_value, evidence_value
+
     if not current_app.config.get("RAG_ENABLE", True):
-        return "", ""
+        retrieval_status.update(
+            {
+                "status": "rag_disabled",
+                "degraded": True,
+                "message": "RAG is disabled; only tool retrieval can provide evidence.",
+            }
+        )
+        return finish("", "")
 
     count_context, count_evidence = _rag_count(question)
     paper_context, paper_evidence = _paper_meta_context(question)
     natural_context, natural_evidence = _natural_doc_context(question)
     species_context, species_evidence = _rag_species(question)
-    semantic_context, semantic_evidence = _semantic_retrieve(question)
-
+    semantic_context, semantic_evidence, semantic_status = _semantic_retrieve_with_status(question)
+    retrieval_status["semantic"] = semantic_status
+    retrieval_status["status"] = semantic_status.get("status") or "unknown"
+    retrieval_status["degraded"] = bool(semantic_status.get("degraded"))
+    retrieval_status["message"] = str(semantic_status.get("message") or "")
     search_text_raw = _normalize_query_text(question, 200)
+    retrieval_status["deterministic_channels"] = [
+        name
+        for name, value in (
+            ("exact_count", count_context),
+            ("paper_metadata", paper_context),
+            ("document_topic", natural_context),
+            ("species_distinct", species_context),
+            ("sql_fulltext", search_text_raw),
+        )
+        if value
+    ]
+
     search_text = _expand_query_text(search_text_raw)
     if not search_text_raw:
         context_parts = [
@@ -5406,7 +6045,7 @@ def _rag_retrieve(question: str):
                 semantic_evidence
             ] if e
         ]
-        return "\n\n".join(context_parts), "\n".join(evidence_parts)
+        return finish("\n\n".join(context_parts), "\n".join(evidence_parts))
 
     rag_tables = current_app.config.get("RAG_TABLES") or ""
     if rag_tables:
@@ -5505,7 +6144,7 @@ def _rag_retrieve(question: str):
                 semantic_evidence
             ] if e
         ]
-        return "\n\n".join(context_parts), "\n".join(evidence_parts)
+        return finish("\n\n".join(context_parts), "\n".join(evidence_parts))
 
     context = "Retrieved records (may be partial):\n" + "\n".join(context_lines)
     evidence_lines = [
@@ -5537,7 +6176,33 @@ def _rag_retrieve(question: str):
     ]
     context = "\n\n".join(merged_contexts)
     evidence = "\n".join(merged_evidence)
-    return context, evidence
+    return finish(context, evidence)
+
+
+def _rag_retrieve_for_request(question: str):
+    """Call the current RAG implementation while preserving test/mocking seams."""
+
+    try:
+        supports_status = "include_status" in inspect.signature(_rag_retrieve).parameters
+    except (TypeError, ValueError):
+        supports_status = False
+    if supports_status:
+        result = _rag_retrieve(question, include_status=True)
+        if isinstance(result, tuple) and len(result) == 3:
+            return result
+    context, evidence = _rag_retrieve(question)
+    _, _, semantic_status = _semantic_retrieve_with_status(question)
+    return (
+        context,
+        evidence,
+        {
+            "status": semantic_status.get("status") or "unknown",
+            "degraded": bool(semantic_status.get("degraded")),
+            "message": str(semantic_status.get("message") or ""),
+            "deterministic_channels": ["legacy_rag"],
+            "semantic": semantic_status,
+        },
+    )
 
 # ---------------------- 通用工具 ----------------------
 
@@ -7028,8 +7693,12 @@ def _fetch_engineered_row(conn, ensure_id: str):
 _ADMIN_INTERNAL_TABLES = {
     "admin_users",
     "admin_audit_logs",
+    "ai_quota_windows",
+    "ai_request_traces",
     "alembic_version",
     "app_settings",
+    "chat_messages",
+    "chat_sessions",
     "runtime_prompt_settings",
     "table_meta",
 }
@@ -8470,6 +9139,7 @@ def chat_model_options():
             "ollama_models": settings.get("ollama_models") or [],
             "deepseek_models": settings.get("deepseek_models") or [],
             "xiaomi_models": settings.get("xiaomi_models") or [],
+            "workbuddy_models": settings.get("workbuddy_models") or [],
         }
     )
 
@@ -8515,7 +9185,7 @@ def chat_identity():
 def chat_open():
     visitor_id, created = _chat_visitor_id(create=True)
     chat_id = _create_chat_id(visitor_id)
-    _get_chat_session(chat_id)
+    runtime_create_session(chat_id, _chat_storage_namespace(visitor_id))
     response = jsonify({"data": chat_id})
     if created:
         _set_chat_visitor_cookie(response, visitor_id)
@@ -8741,6 +9411,43 @@ def chat_message(chat_id):
     if len(message) > _CHAT_MESSAGE_MAX_CHARS:
         return jsonify({"error": "message is too long"}), 413
     stream_requested = bool(payload.get("stream", True))
+    visitor_namespace = _chat_storage_namespace(visitor_id)
+
+    if bool(current_app.config.get("AI_RATE_LIMIT_ENABLE", True)):
+        rate_decision = check_rate_limit(
+            visitor_id,
+            minute_limit=int(current_app.config.get("AI_REQUESTS_PER_MINUTE", 12)),
+            day_limit=int(current_app.config.get("AI_REQUESTS_PER_DAY", 300)),
+        )
+        if not rate_decision.allowed:
+            rate_trace = begin_request_trace(
+                chat_id=chat_id,
+                visitor_namespace=visitor_namespace,
+                question=message,
+                provider="",
+                model="",
+            )
+            rate_trace.route = "rate_limit"
+            rate_trace.mark("rate_limited", **rate_decision.public_metadata())
+            rate_trace.finish(
+                status="rate_limited",
+                error_code=rate_decision.reason,
+            )
+            reset_request_trace()
+            response = jsonify(
+                {
+                    "error": "AI request limit exceeded. 请求过于频繁，请稍后重试。",
+                    "request_id": rate_trace.request_id,
+                    "retry_after": rate_decision.retry_after,
+                }
+            )
+            response.status_code = 429
+            response.headers["Retry-After"] = str(rate_decision.retry_after)
+            response.headers["X-Request-ID"] = rate_trace.request_id
+            response.headers["Cache-Control"] = "no-store"
+            return response
+
+    security = detect_prompt_injection(message)
 
     # Visitor-facing chat has no model picker: the backend resolves the active
     # provider and rotates through its configured models. A client-supplied
@@ -8748,26 +9455,31 @@ def chat_message(chat_id):
     runtime = _apply_model_rotation(_apply_deepseek_thinking(_get_llm_runtime(), payload))
     model = str(runtime.get("model") or "")
     system_prompt = str(runtime.get("system_prompt") or "")
-    # 让助手知道访客正在浏览哪个页面（详情页还会带上该记录的字段）
     page_context_block = _build_page_context_block(payload.get("page_context"))
     if page_context_block:
         system_prompt = f"{system_prompt}\n\n{page_context_block}"
     max_messages = int(runtime.get("max_messages") or 20)
+    max_output_chars = max(1000, int(current_app.config.get("AI_MAX_OUTPUT_CHARS", 50000)))
     lang_detect = bool(current_app.config.get("LANG_DETECT_ENABLE", True))
     intent_router = bool(current_app.config.get("INTENT_ROUTER_ENABLE", True))
     lang = _detect_language(message) if lang_detect else "zh"
     intent = _classify_intent(message) if intent_router else "general"
     style_prompt = _style_prompt_for_intent(intent, lang)
-    history = _normalize_client_history(payload.get("history"), max_messages)
-    if history:
-        _replace_chat_history(chat_id, history, max_messages)
-    should_append_user = True
-    if history:
-        last = history[-1]
-        if str(last.get("role") or "") == "user" and str(last.get("content") or "").strip() == message:
-            should_append_user = False
-    if should_append_user:
-        _append_chat_message(chat_id, "user", message, max_messages)
+
+    if not security.blocked:
+        history = _normalize_client_history(payload.get("history"), max_messages)
+        if history:
+            _replace_chat_history(chat_id, history, max_messages)
+        should_append_user = True
+        if history:
+            last = history[-1]
+            if (
+                str(last.get("role") or "") == "user"
+                and str(last.get("content") or "").strip() == message
+            ):
+                should_append_user = False
+        if should_append_user:
+            _append_chat_message(chat_id, "user", message, max_messages)
 
     strict_evidence = bool(current_app.config.get("STRICT_EVIDENCE_MODE", False))
     force_evidence = _requires_strict_evidence(message)
@@ -8775,31 +9487,95 @@ def chat_message(chat_id):
     session = _get_chat_session(chat_id)
     workflow = _apply_request_workflow_overrides(_get_ai_workflow_config(), payload)
 
-    def _sse(payload: dict):
-        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    trace = begin_request_trace(
+        chat_id=chat_id,
+        visitor_namespace=visitor_namespace,
+        question=message,
+        provider=str(runtime.get("provider") or ""),
+        model=model,
+    )
+    begin_model_budget(
+        int(current_app.config.get("AI_MAX_MODEL_CALLS_PER_REQUEST", 20))
+    )
+
+    def _sse(payload_value: dict):
+        event = {"request_id": trace.request_id}
+        event.update(payload_value)
+        return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+    def _bounded_answer(value: str) -> str:
+        answer = str(value or "").strip()
+        if len(answer) > max_output_chars:
+            trace.mark("output_truncated", original_chars=len(answer), limit=max_output_chars)
+            return answer[: max_output_chars - 3].rstrip() + "..."
+        return answer
 
     def generate():
         complete = ""
         answer_pmids = []
         invalid_pmids = []
+        final_status = "completed"
+        error_code = ""
+        provider_execution = None
+        provider_fallback = None
         try:
-            yield _sse({
-                "type": "status",
-                "status": "Analyzing question",
-                "detail": "Checking the language, intent, and evidence requirements for your request."
-            })
+            yield _sse({"type": "request", "status": "accepted"})
+            trace.mark("stream_opened", security=security.public_metadata())
 
-            yield _sse({
-                "type": "status",
-                "status": "Routing request",
-                "detail": "Letting the conversation router decide whether this request should transform prior chat content, answer directly, or retrieve new evidence.",
-            })
-            if not workflow.get("request_deep_review", True):
-                yield _sse({
+            if security.blocked:
+                complete = fixed_security_refusal(message)
+                trace.route = "security_block"
+                trace.mark("security_blocked", categories=list(security.categories))
+                yield _sse(
+                    {
+                        "type": "security",
+                        "blocked": True,
+                        "categories": list(security.categories),
+                    }
+                )
+                yield _sse(
+                    {
+                        "type": "status",
+                        "status": "Safety policy applied",
+                        "detail": "The request was blocked before any model, database, file, or network access.",
+                    }
+                )
+                yield _sse({"type": "content", "content": complete})
+                yield _sse(
+                    {
+                        "type": "evidence",
+                        "content": "No external retrieval was used.\n- Route: security_block\n- Basis: deterministic prompt-injection policy",
+                        "sources": [],
+                        "provider_execution": None,
+                        "provider_fallback": None,
+                    }
+                )
+                yield "data: [DONE]\n\n"
+                return
+
+            yield _sse(
+                {
                     "type": "status",
-                    "status": "Fast response mode",
-                    "detail": "Deep retrieval review is disabled for this request. The assistant will use a single retrieval pass and skip the final critic.",
-                })
+                    "status": "Analyzing question",
+                    "detail": "Checking the language, intent, and evidence requirements for your request.",
+                }
+            )
+            yield _sse(
+                {
+                    "type": "status",
+                    "status": "Routing request",
+                    "detail": "Letting the conversation router decide whether this request should transform prior chat content, answer directly, or retrieve new evidence.",
+                }
+            )
+            if not workflow.get("request_deep_review", True):
+                yield _sse(
+                    {
+                        "type": "status",
+                        "status": "Fast response mode",
+                        "detail": "Deep retrieval review is disabled for this request. The assistant will use a single retrieval pass and skip the final critic.",
+                    }
+                )
+
             route_decision = _route_conversation_request(
                 runtime,
                 model,
@@ -8810,6 +9586,8 @@ def chat_message(chat_id):
                 route_requires_retrieval,
             )
             route_name = str(route_decision.get("route") or "knowledge_retrieval").strip().lower()
+            trace.route = route_name
+            trace.mark("route_decided", route=route_name)
 
             if route_name == "history_transform":
                 transform_request = {
@@ -8819,262 +9597,208 @@ def chat_message(chat_id):
                     "reference_text": message,
                 }
                 source_role = str(route_decision.get("target_message_role") or "assistant").strip().lower()
-                status_label = "Rewriting previous answer" if source_role == "assistant" else "Rewriting previous message"
-                yield _sse({
-                    "type": "status",
-                    "status": status_label,
-                    "detail": "Using the routed conversation history target as the only source, without running database or literature retrieval.",
-                })
-                complete = _run_history_transform(runtime, model, system_prompt, transform_request, message)
+                status_label = (
+                    "Rewriting previous answer"
+                    if source_role == "assistant"
+                    else "Rewriting previous message"
+                )
+                yield _sse(
+                    {
+                        "type": "status",
+                        "status": status_label,
+                        "detail": "Using the routed conversation history target as the only source, without running database or literature retrieval.",
+                    }
+                )
+                complete = _run_history_transform(
+                    runtime, model, system_prompt, transform_request, message
+                )
                 if not complete:
                     complete = str(transform_request.get("source_text") or "").strip()
+                complete = _bounded_answer(_sanitize_visible_answer(complete, message))
                 if complete:
                     _append_chat_message(chat_id, "assistant", complete, max_messages)
-                evidence_text = _non_retrieval_evidence_text("history_transform", source_role)
-                yield _sse({
-                    "type": "status",
-                    "status": "Delivering final answer",
-                    "detail": "Returning the transformed answer directly from conversation history.",
-                })
+                provider_execution = _provider_execution_metadata(runtime)
+                provider_fallback = _provider_fallback_metadata(runtime)
+                yield _sse(
+                    {
+                        "type": "status",
+                        "status": "Delivering final answer",
+                        "detail": "Returning the transformed answer directly from conversation history.",
+                    }
+                )
                 if stream_requested:
                     for chunk in _stream_text_chunks(complete):
                         yield _sse({"type": "content", "content": chunk})
                 else:
                     yield _sse({"type": "content", "content": complete})
-                yield _sse({
-                    "type": "evidence",
-                    "content": evidence_text,
-                    "sources": [],
-                    "provider_execution": _provider_execution_metadata(runtime),
-                    "provider_fallback": _provider_fallback_metadata(runtime),
-                })
+                yield _sse(
+                    {
+                        "type": "evidence",
+                        "content": _non_retrieval_evidence_text("history_transform", source_role),
+                        "sources": [],
+                        "provider_execution": provider_execution,
+                        "provider_fallback": provider_fallback,
+                    }
+                )
                 yield "data: [DONE]\n\n"
                 return
 
             if route_name == "clarify":
-                complete = str(route_decision.get("clarification_question") or "").strip() or _default_clarification_question(message)
+                complete = str(route_decision.get("clarification_question") or "").strip()
+                complete = complete or _default_clarification_question(message)
                 _append_chat_message(chat_id, "assistant", complete, max_messages)
-                evidence_text = _non_retrieval_evidence_text("clarify")
-                yield _sse({
-                    "type": "status",
-                    "status": "Asking for clarification",
-                    "detail": "The conversation router could not safely identify the exact target or evidence need, so the assistant is asking a focused follow-up question.",
-                })
-                yield _sse({
-                    "type": "status",
-                    "status": "Delivering final answer",
-                    "detail": "Returning a clarification request before any retrieval is attempted.",
-                })
+                yield _sse(
+                    {
+                        "type": "status",
+                        "status": "Asking for clarification",
+                        "detail": "The conversation router could not safely identify the exact target or evidence need, so the assistant is asking a focused follow-up question.",
+                    }
+                )
+                yield _sse(
+                    {
+                        "type": "status",
+                        "status": "Delivering final answer",
+                        "detail": "Returning a clarification request before any retrieval is attempted.",
+                    }
+                )
                 if stream_requested:
                     for chunk in _stream_text_chunks(complete):
                         yield _sse({"type": "content", "content": chunk})
                 else:
                     yield _sse({"type": "content", "content": complete})
-                yield _sse({
-                    "type": "evidence",
-                    "content": evidence_text,
-                    "sources": [],
-                    "provider_execution": None,
-                    "provider_fallback": None,
-                })
+                yield _sse(
+                    {
+                        "type": "evidence",
+                        "content": _non_retrieval_evidence_text("clarify"),
+                        "sources": [],
+                        "provider_execution": None,
+                        "provider_fallback": None,
+                    }
+                )
                 yield "data: [DONE]\n\n"
                 return
 
             if route_name == "direct_answer":
-                yield _sse({
-                    "type": "status",
-                    "status": "Drafting final answer",
-                    "detail": "Answering directly from the conversation context without starting retrieval.",
-                })
-                complete = _run_direct_answer(
-                    runtime,
-                    system_prompt,
-                    session.get("messages") or [],
-                    style_prompt,
-                    message,
-                    model=model,
+                yield _sse(
+                    {
+                        "type": "status",
+                        "status": "Drafting final answer",
+                        "detail": "Answering directly from the conversation context without starting retrieval.",
+                    }
                 )
-                if complete:
-                    _append_chat_message(chat_id, "assistant", complete, max_messages)
-                evidence_text = _non_retrieval_evidence_text("direct_answer")
-                yield _sse({
-                    "type": "status",
-                    "status": "Delivering final answer",
-                    "detail": "Streaming the direct answer produced from conversation context only.",
-                })
+                yield _sse(
+                    {
+                        "type": "status",
+                        "status": "Delivering final answer",
+                        "detail": "Streaming provider deltas from the direct-answer path.",
+                    }
+                )
                 if stream_requested:
-                    for chunk in _stream_text_chunks(complete):
+                    for chunk in _run_direct_answer_stream(
+                        runtime,
+                        system_prompt,
+                        session.get("messages") or [],
+                        style_prompt,
+                        message,
+                        model=model,
+                    ):
+                        complete += chunk
                         yield _sse({"type": "content", "content": chunk})
                 else:
+                    complete = _run_direct_answer(
+                        runtime,
+                        system_prompt,
+                        session.get("messages") or [],
+                        style_prompt,
+                        message,
+                        model=model,
+                    )
                     yield _sse({"type": "content", "content": complete})
-                yield _sse({
-                    "type": "evidence",
-                    "content": evidence_text,
-                    "sources": [],
-                    "provider_execution": _provider_execution_metadata(runtime),
-                    "provider_fallback": _provider_fallback_metadata(runtime),
-                })
+                complete = _bounded_answer(_sanitize_visible_answer(complete, message))
+                if not complete:
+                    raise RuntimeError("empty direct answer")
+                _append_chat_message(chat_id, "assistant", complete, max_messages)
+                provider_execution = _provider_execution_metadata(runtime)
+                provider_fallback = _provider_fallback_metadata(runtime)
+                yield _sse(
+                    {
+                        "type": "evidence",
+                        "content": _non_retrieval_evidence_text("direct_answer"),
+                        "sources": [],
+                        "provider_execution": provider_execution,
+                        "provider_fallback": provider_fallback,
+                    }
+                )
                 yield "data: [DONE]\n\n"
                 return
 
-            rag_context, rag_evidence = _rag_retrieve(message)
-            _, _, _, _, max_chars = _get_tool_router_config()
-            tool_cache = {}
-            tool_signals = _fresh_tool_signals()
-            tool_trace = []
-            current_context = str(rag_context or "").strip()
-            current_evidence = str(rag_evidence or "").strip()
-            next_plan = None
-            last_plan_sig = ""
-            max_rounds = max(1, int(workflow.get("max_retrieval_rounds") or 1))
-            max_total_steps = max(1, int(workflow.get("max_total_tool_steps") or 1))
-            per_round_steps = max(1, int(workflow.get("max_tool_steps_per_round") or 1))
-            judge_enabled = bool(workflow.get("workflow_enable", True)) and bool(workflow.get("retrieval_judge_enable", True)) and max_rounds > 1
-            judge_threshold = float(workflow.get("retrieval_judge_threshold") or 0.8)
+            rag_context, rag_evidence, retrieval_status = _rag_retrieve_for_request(
+                message
+            )
+            trace.semantic_status = str(retrieval_status.get("status") or "")
+            trace.mark(
+                "retrieval_status",
+                status=trace.semantic_status,
+                degraded=bool(retrieval_status.get("degraded")),
+                channels=retrieval_status.get("deterministic_channels") or [],
+            )
+            yield _sse({"type": "retrieval_status", **retrieval_status})
 
-            for round_number in range(1, max_rounds + 1):
-                budget_left = max_total_steps - len(tool_trace)
-                if budget_left <= 0:
-                    yield _sse({
-                        "type": "status",
-                        "status": "Retrieval limit reached",
-                        "detail": "The workflow reached the configured total tool-step limit and will answer with the current evidence.",
-                    })
+            orchestration = _iter_orchestrate_retrieval(
+                message,
+                rag_context,
+                rag_evidence,
+                workflow,
+            )
+            orchestration_result = {}
+            while True:
+                try:
+                    orchestration_event = next(orchestration)
+                except StopIteration as stop:
+                    orchestration_result = stop.value or {}
                     break
+                if orchestration_event.get("type") == "tool":
+                    trace.tool_steps += 1
+                yield _sse(orchestration_event)
 
-                round_budget = min(per_round_steps, budget_left)
-                yield _sse({
-                    "type": "status",
-                    "status": "Searching ENSURE data" if round_number == 1 else "Deepening evidence",
-                    "detail": f"Round {round_number} of {max_rounds}: retrieving database, document, and literature evidence.",
-                })
+            tool_cache = orchestration_result.get("cache") or {}
+            tool_signals = orchestration_result.get("signals") or _fresh_tool_signals()
+            tool_trace = orchestration_result.get("tool_trace") or []
+            trace.tool_steps = len(tool_trace)
+            trace.mark(
+                "retrieval_complete",
+                stop_reason=orchestration_result.get("stop_reason"),
+                tool_steps=len(tool_trace),
+                rounds=len(orchestration_result.get("rounds") or []),
+            )
 
-                round_trace_before = len(tool_trace)
-                round_cache_before = len(tool_cache)
-                if next_plan is None:
-                    round_plan = _augment_plan_with_heuristics(
-                        _plan_tools(message, current_context or rag_context, round_budget),
-                        message,
-                        round_budget,
-                    )
-                else:
-                    round_plan = list(next_plan)
-                round_plan = _filter_tool_calls_for_workflow(round_plan, workflow, round_budget)
-
-                _execute_tool_plan_with_state(round_plan, tool_cache, tool_signals, max_chars, trace_sink=tool_trace)
-                _evidence_gate(
-                    message,
-                    tool_signals,
-                    tool_cache,
-                    len(tool_trace) - round_trace_before,
-                    round_budget,
-                    max_chars,
-                    trace_sink=tool_trace,
-                )
-
-                for trace in tool_trace[round_trace_before:]:
-                    yield _sse({
-                        "type": "tool",
-                        "tool": _sanitize_outbound_tool_text(trace.get("tool") or "tool") or "tool",
-                        "summary": _sanitize_outbound_tool_text(trace.get("summary") or ""),
-                    })
-
-                current_context, current_evidence, _, _ = _compose_cached_context_and_evidence(
-                    rag_context,
-                    rag_evidence,
-                    tool_cache,
-                    max_chars,
-                )
-                new_cache_keys = len(tool_cache) - round_cache_before
-
-                if not workflow.get("workflow_enable", True):
-                    break
-                if round_number >= max_rounds:
-                    break
-                if round_number > 1 and workflow.get("stop_on_no_new_evidence", True) and new_cache_keys <= 0:
-                    yield _sse({
-                        "type": "status",
-                        "status": "Stopping retrieval",
-                        "detail": "The last retrieval pass did not add new evidence, so the assistant will finalize the answer now.",
-                    })
-                    break
-                if not judge_enabled:
-                    break
-
-                yield _sse({
-                    "type": "status",
-                    "status": "Reviewing evidence",
-                    "detail": f"Round {round_number}: judging whether the current evidence is sufficient or needs another retrieval pass.",
-                })
-                judge = _judge_retrieval(message, current_context, current_evidence, workflow, trace=tool_trace)
-                yield _sse(_judge_event_payload(judge, judge_threshold))
-                coverage_score = judge.get("coverage_score")
-                enough = bool(judge.get("enough"))
-                if coverage_score is not None:
-                    enough = enough or float(coverage_score) >= judge_threshold
-                if enough:
-                    yield _sse({
-                        "type": "status",
-                        "status": "Evidence ready",
-                        "detail": "The retrieval judge determined that the current evidence is sufficient.",
-                    })
-                    break
-                if judge.get("stop"):
-                    yield _sse({
-                        "type": "status",
-                        "status": "Stopping retrieval",
-                        "detail": str(judge.get("stop_reason") or "The retrieval judge stopped further deepening and will answer with the current evidence."),
-                    })
-                    break
-
-                next_plan = _filter_tool_calls_for_workflow(judge.get("tool_calls") or [], workflow, round_budget)
-                if not next_plan:
-                    next_plan = _filter_tool_calls_for_workflow(
-                        _augment_plan_with_heuristics(_plan_tools(message, current_context, round_budget), message, round_budget),
-                        workflow,
-                        round_budget,
-                    )
-                next_sig = _plan_signature(next_plan)
-                if not next_plan:
-                    yield _sse({
-                        "type": "status",
-                        "status": "Stopping retrieval",
-                        "detail": "No safe follow-up retrieval plan was produced, so the assistant will answer with the current evidence.",
-                    })
-                    break
-                if workflow.get("stop_on_repeated_plan", True) and next_sig and next_sig == last_plan_sig:
-                    yield _sse({
-                        "type": "status",
-                        "status": "Stopping retrieval",
-                        "detail": "The next retrieval plan repeated the previous one, so the assistant will finalize the answer now.",
-                    })
-                    break
-                last_plan_sig = next_sig
-
-            context_local = current_context
-            evidence_local = current_evidence
+            context_local = str(orchestration_result.get("context") or "").strip()
+            evidence_local = str(orchestration_result.get("evidence") or "").strip()
             if ((strict_evidence and _evidence_required(message)) or force_evidence) and not evidence_local:
                 allowed = _strict_allowed_response(message)
-                fallback = allowed or "当前数据中找不到"
-                _append_chat_message(chat_id, "assistant", fallback, max_messages)
-                yield _sse({"type": "content", "content": fallback})
-                evidence_text = _format_evidence_block(evidence_local)
-                yield _sse({
-                    "type": "evidence",
-                    "content": evidence_text,
-                    "sources": [],
-                    "provider_execution": None,
-                    "provider_fallback": None,
-                })
+                complete = allowed or "当前数据中找不到"
+                _append_chat_message(chat_id, "assistant", complete, max_messages)
+                yield _sse({"type": "content", "content": complete})
+                yield _sse(
+                    {
+                        "type": "evidence",
+                        "content": _format_evidence_block(evidence_local),
+                        "sources": [],
+                        "provider_execution": None,
+                        "provider_fallback": None,
+                        "retrieval_status": retrieval_status,
+                    }
+                )
                 yield "data: [DONE]\n\n"
                 return
 
-            yield _sse({
-                "type": "status",
-                "status": "Drafting final answer",
-                "detail": "Synthesizing the accumulated evidence into a single grounded final answer."
-            })
-
+            yield _sse(
+                {
+                    "type": "status",
+                    "status": "Drafting final answer",
+                    "detail": "Synthesizing the accumulated evidence into a single grounded final answer.",
+                }
+            )
             finalizer = _finalize_answer(
                 runtime,
                 system_prompt,
@@ -9088,12 +9812,14 @@ def chat_message(chat_id):
                 tool_trace,
                 workflow,
             )
+            final_result = {}
             while True:
                 try:
                     yield _sse(next(finalizer))
                 except StopIteration as stop:
                     final_result = stop.value or {}
                     break
+
             complete = str(final_result.get("answer") or "").strip()
             context_local = str(final_result.get("context") or context_local).strip()
             evidence_local = str(final_result.get("evidence") or evidence_local).strip()
@@ -9101,31 +9827,39 @@ def chat_message(chat_id):
             if not isinstance(sources_local, list):
                 sources_local = []
             if not sources_local:
-                sources_local = _build_structured_sources(rag_evidence, tool_cache, tool_trace)
-            answer_provider_execution = final_result.get("provider_execution")
-            answer_provider_fallback = final_result.get("provider_fallback")
+                sources_local = _build_structured_sources(
+                    rag_evidence, tool_cache, tool_trace
+                )
+            provider_execution = final_result.get("provider_execution")
+            provider_fallback = final_result.get("provider_fallback")
             if not complete:
                 complete = "No answer could be generated from the available evidence."
+            complete = _bounded_answer(complete)
 
-            # The reviewed text is the single source of truth from here onward:
-            # validate it, persist it, and stream that exact same string.
-            complete, answer_source_ids, removed_source_ids = _validate_answer_source_citations(
-                complete,
-                sources_local,
-                require_citation=bool(sources_local),
+            complete, answer_source_ids, removed_source_ids = (
+                _validate_answer_source_citations(
+                    complete,
+                    sources_local,
+                    require_citation=bool(sources_local),
+                )
             )
             answer_pmids, invalid_pmids = _check_answer_pmids(complete, context_local)
             removed_pmids = list(invalid_pmids)
             if invalid_pmids:
                 complete = _remove_invalid_pmids(complete, invalid_pmids)
-                answer_pmids, invalid_pmids = _check_answer_pmids(complete, context_local)
+                answer_pmids, invalid_pmids = _check_answer_pmids(
+                    complete, context_local
+                )
+            complete = _bounded_answer(complete)
             _append_chat_message(chat_id, "assistant", complete, max_messages)
 
-            yield _sse({
-                "type": "status",
-                "status": "Delivering final answer",
-                "detail": "Streaming the final reviewed answer and packaging the supporting evidence trace.",
-            })
+            yield _sse(
+                {
+                    "type": "status",
+                    "status": "Delivering final answer",
+                    "detail": "Streaming the final reviewed answer and packaging the supporting evidence trace.",
+                }
+            )
             if stream_requested:
                 for chunk in _stream_text_chunks(complete):
                     yield _sse({"type": "content", "content": chunk})
@@ -9137,31 +9871,66 @@ def chat_message(chat_id):
             if removed_pmids:
                 evidence_text += "\nInvalid PMIDs removed: " + ", ".join(removed_pmids)
             if removed_source_ids:
-                evidence_text += "\nInvalid source citations removed: " + ", ".join(removed_source_ids)
-            yield _sse({
-                "type": "evidence",
-                "content": evidence_text,
-                "sources": sources_local,
-                "provider_execution": answer_provider_execution,
-                "provider_fallback": answer_provider_fallback,
-                "citation_validation": {
-                    "cited_source_ids": answer_source_ids,
-                    "removed_source_ids": removed_source_ids,
-                },
-            })
+                evidence_text += "\nInvalid source citations removed: " + ", ".join(
+                    removed_source_ids
+                )
+            yield _sse(
+                {
+                    "type": "evidence",
+                    "content": evidence_text,
+                    "sources": sources_local,
+                    "provider_execution": provider_execution,
+                    "provider_fallback": provider_fallback,
+                    "citation_validation": {
+                        "cited_source_ids": answer_source_ids,
+                        "removed_source_ids": removed_source_ids,
+                    },
+                    "retrieval_status": retrieval_status,
+                }
+            )
+        except ModelBudgetExceeded:
+            final_status = "budget_exhausted"
+            error_code = "model_budget_exceeded"
+            trace.mark("model_budget_exceeded")
+            yield _sse(
+                {
+                    "type": "error",
+                    "code": "model_budget_exceeded",
+                    "content": "本次请求的模型调用预算已用完，请缩小问题范围后重试。",
+                }
+            )
         except Exception:
+            final_status = "failed"
+            error_code = "unhandled_stream_error"
             current_app.logger.exception("Unhandled assistant chat stream failure")
-            yield _sse({
-                "type": "error",
-                "content": "Unable to complete this request safely. Please try again later. 暂时无法安全完成此请求，请稍后重试。",
-            })
+            yield _sse(
+                {
+                    "type": "error",
+                    "content": "Unable to complete this request safely. Please try again later. 暂时无法安全完成此请求，请稍后重试。",
+                }
+            )
+        finally:
+            trace.finish(
+                status=final_status,
+                output_chars=len(complete),
+                error_code=error_code,
+                provider_execution=provider_execution,
+                provider_fallback=provider_fallback,
+            )
+            reset_request_trace()
+            reset_model_budget()
         yield "data: [DONE]\n\n"
 
     headers = {
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
+        "X-Request-ID": trace.request_id,
     }
-    return Response(stream_with_context(generate()), mimetype="text/event-stream", headers=headers)
+    return Response(
+        stream_with_context(generate()),
+        mimetype="text/event-stream",
+        headers=headers,
+    )
 
 
 @bp.route("/embedding/rebuild", methods=["POST"])
@@ -9209,6 +9978,23 @@ def _query_table_info(table: str) -> dict:
         "table": table,
         "columns": [{"name": c["name"], "type": str(c["type"])} for c in cols],
     }
+
+
+def _query_table_count(data: dict) -> dict:
+    data = data or {}
+    table = _normalize_public_table_name(data.get("table"))
+    if not table:
+        return _error_result("table must be one of the public count tables", 400)
+    insp = db.inspect(db.engine)
+    if table not in insp.get_table_names():
+        return _error_result(f"Table '{table}' does not exist", 404)
+    try:
+        with db.engine.connect() as conn:
+            total = conn.execute(text(f"SELECT COUNT(*) FROM `{table}`")).scalar()
+    except Exception as exc:
+        return _error_result(str(exc), 500)
+    return {"table": table, "total": int(total or 0)}
+
 
 def _query_table_rows(data: dict) -> dict:
     data = data or {}

@@ -11,8 +11,9 @@ from .models import AppSetting
 
 DEFAULT_DEEPSEEK_MODELS = ["deepseek-v4-pro"]
 DEFAULT_XIAOMI_MODELS = ["mimo-v2.5-pro"]
+DEFAULT_WORKBUDDY_MODELS = ["deepseek-v4.1-flash", "hy4flash-free"]
 DEFAULT_OLLAMA_MODELS = []
-SUPPORTED_LLM_PROVIDERS = ("ollama", "deepseek", "xiaomi")
+SUPPORTED_LLM_PROVIDERS = ("ollama", "deepseek", "xiaomi", "workbuddy")
 DEFAULT_AI_MAX_RETRIEVAL_ROUNDS = 2
 DEFAULT_AI_MAX_TOOL_STEPS_PER_ROUND = 4
 DEFAULT_AI_MAX_TOTAL_TOOL_STEPS = 12
@@ -37,6 +38,10 @@ DEFAULT_SETTING_FACTORIES = {
     "llm_xiaomi_api_key": lambda: str(current_app.config.get("XIAOMI_API_KEY") or ""),
     "llm_xiaomi_default_model": lambda: str(current_app.config.get("XIAOMI_MODEL") or "mimo-v2.5-pro"),
     "llm_xiaomi_models_json": lambda: json.dumps(DEFAULT_XIAOMI_MODELS, ensure_ascii=False),
+    "llm_workbuddy_base_url": lambda: str(current_app.config.get("WORKBUDDY_BASE_URL") or "https://dsh.lumoxuan.cn/workbuddy-api/v1"),
+    "llm_workbuddy_api_key": lambda: str(current_app.config.get("WORKBUDDY_API_KEY") or ""),
+    "llm_workbuddy_default_model": lambda: str(current_app.config.get("WORKBUDDY_MODEL") or "deepseek-v4.1-flash"),
+    "llm_workbuddy_models_json": lambda: json.dumps(DEFAULT_WORKBUDDY_MODELS, ensure_ascii=False),
     "ai_workflow_enable": lambda: "1",
     "ai_conversation_router_enable": lambda: "1",
     "ai_conversation_router_model": lambda: "",
@@ -174,6 +179,10 @@ def get_llm_settings(include_secrets: bool = False) -> dict:
         get_setting("llm_xiaomi_models_json", ""),
         DEFAULT_XIAOMI_MODELS,
     )
+    workbuddy_models = _json_list(
+        get_setting("llm_workbuddy_models_json", ""),
+        DEFAULT_WORKBUDDY_MODELS,
+    )
 
     if active_provider not in SUPPORTED_LLM_PROVIDERS:
         active_provider = "deepseek"
@@ -182,12 +191,13 @@ def get_llm_settings(include_secrets: bool = False) -> dict:
         provider_default_models = {
             "deepseek": str(get_setting("llm_deepseek_default_model", "deepseek-v4-pro")),
             "xiaomi": str(get_setting("llm_xiaomi_default_model", "mimo-v2.5-pro")),
+            "workbuddy": str(get_setting("llm_workbuddy_default_model", "deepseek-v4.1-flash")),
             "ollama": str(get_setting("llm_ollama_default_model", "")),
         }
         active_model = provider_default_models.get(active_provider, "")
 
     model_options = []
-    for name in ollama_models + deepseek_models + xiaomi_models:
+    for name in ollama_models + deepseek_models + xiaomi_models + workbuddy_models:
         if name not in model_options:
             model_options.append(name)
     if active_model and active_model not in model_options:
@@ -208,22 +218,28 @@ def get_llm_settings(include_secrets: bool = False) -> dict:
         "xiaomi_base_url": str(get_setting("llm_xiaomi_base_url", "https://api.xiaomimimo.com/v1") or "").strip(),
         "xiaomi_default_model": str(get_setting("llm_xiaomi_default_model", "mimo-v2.5-pro") or "").strip(),
         "xiaomi_models": xiaomi_models,
+        "workbuddy_base_url": str(get_setting("llm_workbuddy_base_url", "https://dsh.lumoxuan.cn/workbuddy-api/v1") or "").strip(),
+        "workbuddy_default_model": str(get_setting("llm_workbuddy_default_model", "deepseek-v4.1-flash") or "").strip(),
+        "workbuddy_models": workbuddy_models,
         "model_options": model_options,
     }
     if include_secrets:
         data["deepseek_api_key"] = str(get_setting("llm_deepseek_api_key", "") or "").strip()
         data["xiaomi_api_key"] = str(get_setting("llm_xiaomi_api_key", "") or "").strip()
+        data["workbuddy_api_key"] = str(get_setting("llm_workbuddy_api_key", "") or "").strip()
     else:
         value = str(get_setting("llm_deepseek_api_key", "") or "").strip()
         data["deepseek_api_key_masked"] = value[:6] + "..." + value[-4:] if len(value) > 12 else ("***" if value else "")
         value = str(get_setting("llm_xiaomi_api_key", "") or "").strip()
         data["xiaomi_api_key_masked"] = value[:6] + "..." + value[-4:] if len(value) > 12 else ("***" if value else "")
+        value = str(get_setting("llm_workbuddy_api_key", "") or "").strip()
+        data["workbuddy_api_key_masked"] = value[:6] + "..." + value[-4:] if len(value) > 12 else ("***" if value else "")
     return data
 
 
 def redact_llm_settings_for_audit(settings: dict | None) -> dict:
     redacted = dict(settings or {})
-    for field in ("deepseek_api_key", "xiaomi_api_key"):
+    for field in ("deepseek_api_key", "xiaomi_api_key", "workbuddy_api_key"):
         if field in redacted:
             redacted[field] = "[REDACTED]" if redacted.get(field) else ""
     return redacted
@@ -259,12 +275,17 @@ def save_llm_settings(payload: dict):
         "llm_xiaomi_base_url": str(payload.get("xiaomi_base_url") or "").strip(),
         "llm_xiaomi_default_model": str(payload.get("xiaomi_default_model") or "").strip(),
         "llm_xiaomi_models_json": _csv_or_list_to_json(payload.get("xiaomi_models"), DEFAULT_XIAOMI_MODELS),
+        "llm_workbuddy_base_url": str(payload.get("workbuddy_base_url") or "").strip(),
+        "llm_workbuddy_default_model": str(payload.get("workbuddy_default_model") or "").strip(),
+        "llm_workbuddy_models_json": _csv_or_list_to_json(payload.get("workbuddy_models"), DEFAULT_WORKBUDDY_MODELS),
     }
 
     if "deepseek_api_key" in payload:
         updates["llm_deepseek_api_key"] = str(payload.get("deepseek_api_key") or "").strip()
     if "xiaomi_api_key" in payload:
         updates["llm_xiaomi_api_key"] = str(payload.get("xiaomi_api_key") or "").strip()
+    if "workbuddy_api_key" in payload:
+        updates["llm_workbuddy_api_key"] = str(payload.get("workbuddy_api_key") or "").strip()
 
     provider = updates["llm_active_provider"]
     if provider not in SUPPORTED_LLM_PROVIDERS:
@@ -275,6 +296,7 @@ def save_llm_settings(payload: dict):
         updates["llm_active_model"] = {
             "deepseek": updates["llm_deepseek_default_model"],
             "xiaomi": updates["llm_xiaomi_default_model"],
+            "workbuddy": updates["llm_workbuddy_default_model"],
             "ollama": updates["llm_ollama_default_model"],
         }.get(provider, "")
 
