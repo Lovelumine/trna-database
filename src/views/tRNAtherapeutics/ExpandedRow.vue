@@ -600,9 +600,9 @@ export default defineComponent({
         });
 
         // 可视化底图（按需保留）
-        d3.json("https://minio.lumoxuan.cn/ensure/trnaviz/ala.json")
+        d3.json("/media/ensure/trnaviz/ala.json")
           .then(plotData => {
-            draw_cloverleaf(plotData, "Ala", "https://minio.lumoxuan.cn/ensure/trnaviz/ala.json");
+            draw_cloverleaf(plotData, "Ala", "/media/ensure/trnaviz/ala.json");
             draw_base_distro(plotData, 'cloverleaf');
           })
           .catch(() => {});

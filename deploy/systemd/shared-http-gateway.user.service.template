@@ -1,0 +1,17 @@
+[Unit]
+Description=Shared HTTP gateway for LLM-tRNAAlign and ENSURE
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=__GATEWAY_DATA_DIR__
+Environment="LUA_PATH=/www/server/nginx/lib/lua/?.lua;;"
+ExecStartPre=__NGINX_BIN__ -p __GATEWAY_DATA_DIR__ -c __GATEWAY_CONFIG__ -t
+ExecStart=__NGINX_BIN__ -p __GATEWAY_DATA_DIR__ -c __GATEWAY_CONFIG__ -g "daemon off;"
+ExecReload=__NGINX_BIN__ -p __GATEWAY_DATA_DIR__ -c __GATEWAY_CONFIG__ -s reload
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=default.target

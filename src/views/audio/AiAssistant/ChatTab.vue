@@ -14,7 +14,7 @@ const props = defineProps<{
 const apiKey = '';
 const { messages, sendMessage: sendChatMessage } = useChat(apiKey);
 
-const botAvatar = 'https://minio.lumoxuan.cn/ensure/bot/bot-image.png';
+const botAvatar = '/media/ensure/bot/bot-image.png';
 const userAvatar = 'https://framerusercontent.com/images/JnbQ2qAMPu3VRXkbzDhwoMnHpk.png';
 
 const chatBox = ref<HTMLElement | null>(null);

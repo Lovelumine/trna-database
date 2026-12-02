@@ -2,7 +2,7 @@
   <header ref="headerRef" class="site--header" :style="headerStyle">
     <div ref="brandRef" class="site--header__brand">
       <router-link to="/" class="site--url" aria-label="18-tRNA therapeutics database">
-        <img src="https://minio.lumoxuan.cn/ensure/bot/logo.webp" class="avatar" alt="18-tRNA therapeutics database">
+        <img :src="'/media/ensure/bot/logo.webp'" class="avatar" alt="18-tRNA therapeutics database">
         <span class="mobile-brand-mark">
           <span class="mobile-brand-mark__title">ENSURE</span>
           <span class="mobile-brand-mark__meta">Suppressor tRNA</span>

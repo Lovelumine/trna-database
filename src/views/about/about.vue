@@ -24,21 +24,21 @@
           <div class="tools-grid">
             <el-card shadow="always" class="tool-card">
               <a href="https://bioinformaticsscience.cn/rmbase/" target="_blank">
-                <el-image src="https://minio.lumoxuan.cn/ensure/about/logoRMBase3.png" fit="contain" alt="RMBase Logo"></el-image>
+                <el-image :src="'/media/ensure/about/logoRMBase3.png'" fit="contain" alt="RMBase Logo"></el-image>
               </a>
               <h4>RMBase V3.0</h4>
               <p class="info-text">Deciphering the Map of RNA Modifications from Epitranscriptome Sequencing Data. (Xuan et al. Nucleic Acids Res. 2018 Jan 4;46(D1):D327-34.)</p>
             </el-card>
             <el-card shadow="always" class="tool-card">
               <a href="https://rnasysu.com/encori/" target="_blank">
-                <el-image src="https://minio.lumoxuan.cn/ensure/about/starBase_logo.png" fit="contain" alt="StarBase Logo"></el-image>
+                <el-image :src="'/media/ensure/about/starBase_logo.png'" fit="contain" alt="StarBase Logo"></el-image>
               </a>
               <h4>ENCORI</h4>
               <p class="info-text">A database for exploring miRNA-mRNA and miRNA-ncRNA interaction maps from Argonaute and other RBP CLIP-Seq data. (Li et al. Nucleic Acids Res. 2014;42:D92-7.)</p>
             </el-card>
             <el-card shadow="always" class="tool-card">
               <a href="http://rna.sysu.edu.cn/chipbase" target="_blank">
-                <el-image src="https://minio.lumoxuan.cn/ensure/about/ChIPBase Logo.png" fit="contain" alt="ChIPBase Logo"></el-image>
+                <el-image :src="'/media/ensure/about/ChIPBase%20Logo.png'" fit="contain" alt="ChIPBase Logo"></el-image>
               </a>
               <h4>ChIPBase v3.0</h4>
               <p class="info-text">Decoding transcriptional regulatory networks of non-coding RNAs and protein-coding genes from ChIP-seq data. (Zhou et al. Nucleic Acids Res. 2017 Jan 04;45(D1):D43-D50.)</p>

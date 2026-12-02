@@ -32,6 +32,7 @@ import re
 import requests
 from PIL import Image
 from werkzeug.utils import secure_filename
+from werkzeug.http import http_date
 from . import db
 from .admin import (
     admin_required,
@@ -5585,23 +5586,23 @@ def _minio_object_key(table: str, fmt: str, signature: str) -> str:
     return f"{prefix}/{table}/{table}_{fmt}_{signature}.{fmt}"
 
 def _get_minio_public_base() -> str:
-    base = current_app.config.get("MINIO_PUBLIC_BASE") or ""
-    if base:
-        return base.rstrip("/")
-    endpoint = current_app.config.get("MINIO_ENDPOINT") or ""
-    bucket = current_app.config.get("MINIO_BUCKET") or ""
-    if not (endpoint and bucket):
-        return ""
-    secure = current_app.config.get("MINIO_SECURE")
-    scheme = "https" if secure is True or str(endpoint).startswith("https://") else "http"
-    endpoint = _normalize_minio_endpoint(endpoint)
-    return f"{scheme}://{endpoint}/{bucket}"
+    base = str(current_app.config.get("MINIO_PUBLIC_BASE") or "").strip()
+    if not base:
+        return "/media/ensure"
+    parsed = urlsplit(base)
+    if parsed.scheme or parsed.netloc:
+        current_app.logger.error(
+            "MINIO_PUBLIC_BASE must be same-origin; using /media/ensure"
+        )
+        return "/media/ensure"
+    return f"/{base.strip('/')}"
 
 def _minio_public_url(key: str) -> str:
     base = _get_minio_public_base()
-    if not base:
+    normalized_key = str(key or "").strip().lstrip("/")
+    if not base or not normalized_key:
         return ""
-    return f"{base}/{key}"
+    return f"{base}/{quote(normalized_key, safe='/')}"
 
 
 _MEDIA_FORMAT_INFO = {
@@ -5724,10 +5725,18 @@ def _find_media_asset_for_doc_src(src: str) -> MediaAsset | None:
     asset = MediaAsset.query.filter_by(public_url=normalized).order_by(MediaAsset.id.desc()).first()
     if asset:
         return asset
-    public_base = _get_minio_public_base()
+    parsed = urlsplit(normalized)
+    path = unquote(parsed.path or "")
     object_key = ""
-    if public_base and normalized.startswith(f"{public_base.rstrip('/')}/"):
-        object_key = normalized[len(public_base.rstrip("/")) + 1 :]
+    public_base = _get_minio_public_base()
+    for prefix in (
+        f"{public_base.rstrip('/')}/",
+        "/media/ensure/",
+        "/ensure/",
+    ):
+        if path.startswith(prefix):
+            object_key = path[len(prefix) :]
+            break
     if object_key:
         asset = MediaAsset.query.filter_by(object_key=object_key).order_by(MediaAsset.id.desc()).first()
         if asset:
@@ -6286,6 +6295,181 @@ def _minio_object_status(client, bucket: str, key: str):
         except Exception:
             pass
         return False, str(exc)
+
+
+_MEDIA_BYTE_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+def _minio_error_code(exc: Exception) -> str:
+    try:
+        from minio.error import S3Error
+
+        if isinstance(exc, S3Error):
+            return str(exc.code or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _safe_public_media_key(value: str) -> str:
+    key = str(value or "").strip().lstrip("/")
+    if not key or "\x00" in key or "\\" in key:
+        return ""
+    if any(part in {".", ".."} for part in key.split("/")):
+        return ""
+    return key
+
+
+def _parse_byte_range(range_header: str, size: int) -> tuple[int, int] | None:
+    value = str(range_header or "").strip()
+    if not value:
+        return None
+    match = _MEDIA_BYTE_RANGE_RE.fullmatch(value)
+    if not match or int(size or 0) <= 0:
+        raise ValueError("unsupported byte range")
+
+    start_text, end_text = match.groups()
+    if not start_text and not end_text:
+        raise ValueError("empty byte range")
+
+    if start_text:
+        start = int(start_text)
+        if start >= size:
+            raise ValueError("byte range starts after object")
+        end = min(int(end_text), size - 1) if end_text else size - 1
+        if end < start:
+            raise ValueError("byte range end precedes start")
+        return start, end
+
+    suffix_length = int(end_text)
+    if suffix_length <= 0:
+        raise ValueError("invalid suffix byte range")
+    return max(size - suffix_length, 0), size - 1
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    expected = str(etag or "").strip()
+    if not expected:
+        return False
+    normalized_expected = expected.removeprefix("W/")
+    for candidate in str(if_none_match or "").split(","):
+        normalized_candidate = candidate.strip()
+        if normalized_candidate == "*":
+            return True
+        if normalized_candidate.removeprefix("W/") == normalized_expected:
+            return True
+    return False
+
+
+def _public_media_content_type(key: str, value) -> str:
+    content_type = str(value or "").strip()
+    if content_type and content_type.lower() != "application/octet-stream":
+        return content_type
+    guessed, _ = mimetypes.guess_type(key)
+    return guessed or "application/octet-stream"
+
+
+@bp.route("/media/ensure/<path:object_key>", methods=["GET", "HEAD"])
+def public_ensure_media(object_key: str):
+    key = _safe_public_media_key(object_key)
+    if not key:
+        return Response("Not found", status=404, content_type="text/plain; charset=utf-8")
+
+    bucket = str(current_app.config.get("MINIO_BUCKET") or "").strip()
+    client = _get_minio_client()
+    if not bucket or not client:
+        current_app.logger.error("MinIO media proxy is not configured")
+        return Response(
+            "Media storage unavailable",
+            status=503,
+            content_type="text/plain; charset=utf-8",
+        )
+
+    try:
+        stat = client.stat_object(bucket, key)
+    except Exception as exc:
+        if _minio_error_code(exc) in ("NoSuchKey", "NoSuchObject", "NoSuchBucket"):
+            return Response("Not found", status=404, content_type="text/plain; charset=utf-8")
+        current_app.logger.exception("Failed to stat MinIO media object %s", key)
+        return Response(
+            "Media storage unavailable",
+            status=503,
+            content_type="text/plain; charset=utf-8",
+        )
+
+    size = max(int(getattr(stat, "size", 0) or 0), 0)
+    content_type = _public_media_content_type(
+        key,
+        getattr(stat, "content_type", ""),
+    )
+    etag = str(getattr(stat, "etag", "") or "").strip()
+    if etag and not etag.startswith('"'):
+        etag = f'"{etag}"'
+    last_modified = getattr(stat, "last_modified", None)
+
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=3600",
+        "Content-Type": content_type,
+        "X-Content-Type-Options": "nosniff",
+    }
+    if etag:
+        headers["ETag"] = etag
+    if last_modified:
+        headers["Last-Modified"] = http_date(last_modified.timestamp())
+
+    if _etag_matches(request.headers.get("If-None-Match", ""), etag):
+        headers.pop("Content-Type", None)
+        return Response(status=304, headers=headers)
+
+    range_header = request.headers.get("Range", "")
+    if_range = request.headers.get("If-Range", "").strip()
+    if if_range and if_range not in {etag, headers.get("Last-Modified", "")}:
+        range_header = ""
+
+    try:
+        byte_range = _parse_byte_range(range_header, size)
+    except ValueError:
+        headers["Content-Range"] = f"bytes */{size}"
+        return Response(status=416, headers=headers)
+
+    if byte_range:
+        start, end = byte_range
+        length = end - start + 1
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        headers["Content-Length"] = str(length)
+        status = 206
+    else:
+        start = 0
+        length = size
+        headers["Content-Length"] = str(size)
+        status = 200
+
+    if request.method == "HEAD":
+        return Response(status=status, headers=headers)
+
+    try:
+        obj = client.get_object(bucket, key, offset=start, length=length)
+    except Exception as exc:
+        if _minio_error_code(exc) in ("NoSuchKey", "NoSuchObject", "NoSuchBucket"):
+            return Response("Not found", status=404, content_type="text/plain; charset=utf-8")
+        current_app.logger.exception("Failed to open MinIO media object %s", key)
+        return Response(
+            "Media storage unavailable",
+            status=503,
+            content_type="text/plain; charset=utf-8",
+        )
+
+    def generate():
+        try:
+            for data in obj.stream(64 * 1024):
+                yield data
+        finally:
+            obj.close()
+            obj.release_conn()
+
+    return Response(stream_with_context(generate()), status=status, headers=headers)
+
 
 def _get_table_signature(table: str) -> str:
     with db.engine.connect() as conn:

@@ -146,7 +146,7 @@ const getViewerBackground = () => {
 
 const buildCifUrl = (fileId: string, sampleIndex: number) => {
   const lowerId = fileId.toLowerCase();
-  const baseUrl = `https://minio.lumoxuan.cn/ensure/ensure-af3/${lowerId}fold`;
+  const baseUrl = `/media/ensure/ensure-af3/${lowerId}fold`;
   return `${baseUrl}/seed-1_sample-${sampleIndex}/model.cif`;
 };
 

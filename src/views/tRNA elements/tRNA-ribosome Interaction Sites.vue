@@ -143,9 +143,9 @@ export default defineComponent({
 
     // 图片 & lightbox
     const images = [
-      'https://minio.lumoxuan.cn/ensure/elementpic/A-site.png',
-      'https://minio.lumoxuan.cn/ensure/elementpic/P-site.png',
-      'https://minio.lumoxuan.cn/ensure/elementpic/E-site.png'
+      '/media/ensure/elementpic/A-site.png',
+      '/media/ensure/elementpic/P-site.png',
+      '/media/ensure/elementpic/E-site.png'
     ];
     const alts = ['A-site', 'P-site', 'E-site'];
     const lightbox = ref({ visible: false, index: 0 });

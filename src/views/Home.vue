@@ -38,7 +38,7 @@
           <figure class="figure-card" style="--i: 1">
             <div class="image-card">
               <img
-                :src="'https://minio.lumoxuan.cn/ensure/picture/structure.png'"
+                :src="'/media/ensure/picture/structure.png'"
                 @click="openLightbox(0)"
                 class="centered-image"
                 alt="Structure"
@@ -49,7 +49,7 @@
           <figure class="figure-card" style="--i: 2">
             <div class="image-card">
               <img
-                :src="'https://minio.lumoxuan.cn/ensure/picture/flowchart-ENSURE.png'"
+                :src="'/media/ensure/picture/flowchart-ENSURE.png'"
                 @click="openLightbox(1)"
                 class="centered-image"
                 alt="Flowchart ENSURE"
@@ -149,7 +149,7 @@
 
       <vue-easy-lightbox
         :visible="showViewer"
-        :imgs="['https://minio.lumoxuan.cn/ensure/picture/structure.png', 'https://minio.lumoxuan.cn/ensure/picture/flowchart-ENSURE.png']"
+        :imgs="['/media/ensure/picture/structure.png', '/media/ensure/picture/flowchart-ENSURE.png']"
         :index="currentIndex"
         @hide="showViewer = false"
       />

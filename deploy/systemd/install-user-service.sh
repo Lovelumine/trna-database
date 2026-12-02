@@ -8,12 +8,19 @@ START_SCRIPT="$FLASK_DIR/start_backend.sh"
 TEMPLATE="$SCRIPT_DIR/ensure-backend.user.service.template"
 USER_SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 SERVICE_FILE="$USER_SYSTEMD_DIR/ensure-backend.service"
-PYTHON_BIN_DIR="$(dirname "$(command -v python3)")"
+VENV_PYTHON="$FLASK_DIR/.venv/bin/python"
 
 if [[ ! -x "$START_SCRIPT" ]]; then
   echo "[ENSURE] start script is not executable: $START_SCRIPT" >&2
   exit 1
 fi
+if [[ ! -x "$VENV_PYTHON" ]]; then
+  echo "[ENSURE] Python virtualenv is missing: $VENV_PYTHON" >&2
+  echo "[ENSURE] Create it with: python3.12 -m venv Flask/.venv && Flask/.venv/bin/pip install -r Flask/requirements.txt" >&2
+  exit 1
+fi
+
+PYTHON_BIN_DIR="$(dirname "$VENV_PYTHON")"
 
 mkdir -p "$USER_SYSTEMD_DIR"
 

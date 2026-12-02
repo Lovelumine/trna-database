@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import io
 import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import pytest
 from flask import Flask
+from PIL import Image
 
 
 FLASK_ROOT = Path(__file__).resolve().parents[1]
@@ -204,6 +207,254 @@ def _make_asset():
         created_by_username="media-admin",
         created_at=None,
     )
+
+
+class FakeMinioObject:
+    def __init__(self, payload: bytes):
+        self.payload = payload
+        self.closed = False
+        self.released = False
+
+    def stream(self, chunk_size):
+        for index in range(0, len(self.payload), chunk_size):
+            yield self.payload[index : index + chunk_size]
+
+    def close(self):
+        self.closed = True
+
+    def release_conn(self):
+        self.released = True
+
+
+class FakeMinioClient:
+    def __init__(self, payload: bytes, content_type: str = "image/png"):
+        self.payload = payload
+        self.content_type = content_type
+        self.get_calls = []
+        self.last_object = None
+
+    def stat_object(self, bucket, key):
+        return SimpleNamespace(
+            size=len(self.payload),
+            content_type=self.content_type,
+            etag="test-etag",
+            last_modified=None,
+        )
+
+    def get_object(self, bucket, key, offset=0, length=None):
+        self.get_calls.append(
+            {"bucket": bucket, "key": key, "offset": offset, "length": length}
+        )
+        end = len(self.payload) if length is None else offset + length
+        self.last_object = FakeMinioObject(self.payload[offset:end])
+        return self.last_object
+
+
+class FakeUploadMinioClient:
+    def __init__(self):
+        self.uploads = []
+
+    def put_object(self, bucket, key, stream, length, content_type):
+        self.uploads.append(
+            {
+                "bucket": bucket,
+                "key": key,
+                "payload": stream.read(),
+                "length": length,
+                "content_type": content_type,
+            }
+        )
+
+
+def test_minio_public_url_is_same_origin_and_encodes_object_names(
+    media_app: Flask,
+):
+    with media_app.app_context():
+        media_app.config["MINIO_PUBLIC_BASE"] = "/media/ensure"
+        assert (
+            routes._minio_public_url("about/ChIPBase Logo.png")
+            == "/media/ensure/about/ChIPBase%20Logo.png"
+        )
+        assert (
+            routes._minio_public_url("video/从细胞到餐桌.mp4")
+            == "/media/ensure/video/%E4%BB%8E%E7%BB%86%E8%83%9E%E5%88%B0%E9%A4%90%E6%A1%8C.mp4"
+        )
+
+        media_app.config["MINIO_PUBLIC_BASE"] = "https://minio.lumoxuan.cn/ensure"
+        assert routes._get_minio_public_base() == "/media/ensure"
+
+
+def test_find_media_asset_for_doc_src_supports_legacy_and_proxy_urls(
+    media_app: Flask,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    asset = _make_asset()
+    asset.object_key = "about/ChIPBase Logo.png"
+    original_query = routes.MediaAsset.__dict__.get("query")
+    type.__setattr__(routes.MediaAsset, "query", FakeAssetQueryRouter(asset))
+
+    try:
+        with media_app.app_context():
+            media_app.config["MINIO_PUBLIC_BASE"] = "/media/ensure"
+            legacy = routes._find_media_asset_for_doc_src(
+                "https://minio.lumoxuan.cn/ensure/about/ChIPBase Logo.png"
+            )
+            proxied = routes._find_media_asset_for_doc_src(
+                "/media/ensure/about/ChIPBase%20Logo.png"
+            )
+    finally:
+        if original_query is not None:
+            type.__setattr__(routes.MediaAsset, "query", original_query)
+
+    assert legacy is asset
+    assert proxied is asset
+
+
+def test_public_media_route_streams_get_and_supports_head(
+    media_app: Flask,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    payload = b"0123456789abcdefghij"
+    fake_client = FakeMinioClient(payload)
+    media_app.config["MINIO_BUCKET"] = "ensure"
+    monkeypatch.setattr(routes, "_get_minio_client", lambda: fake_client)
+    client = media_app.test_client()
+
+    response = client.get(
+        f"/media/ensure/{quote('video/从细胞到餐桌.mp4')}"
+    )
+    assert response.status_code == 200
+    assert response.data == payload
+    assert response.headers["Content-Type"] == "image/png"
+    assert response.headers["Content-Length"] == str(len(payload))
+    assert response.headers["Accept-Ranges"] == "bytes"
+    assert response.headers["ETag"] == '"test-etag"'
+    assert response.headers["Cache-Control"] == "public, max-age=3600"
+    assert fake_client.get_calls == [
+        {
+            "bucket": "ensure",
+            "key": "video/从细胞到餐桌.mp4",
+            "offset": 0,
+            "length": len(payload),
+        }
+    ]
+    assert fake_client.last_object.closed is True
+    assert fake_client.last_object.released is True
+
+    fake_client.get_calls.clear()
+    head = client.head("/media/ensure/picture/sample.png")
+    assert head.status_code == 200
+    assert head.data == b""
+    assert head.headers["Content-Length"] == str(len(payload))
+    assert fake_client.get_calls == []
+
+
+def test_public_media_route_supports_byte_ranges(
+    media_app: Flask,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    payload = b"0123456789abcdefghij"
+    fake_client = FakeMinioClient(payload, content_type="video/mp4")
+    media_app.config["MINIO_BUCKET"] = "ensure"
+    monkeypatch.setattr(routes, "_get_minio_client", lambda: fake_client)
+    client = media_app.test_client()
+
+    response = client.get(
+        "/media/ensure/video/demo.mp4",
+        headers={"Range": "bytes=3-8"},
+    )
+    assert response.status_code == 206
+    assert response.data == b"345678"
+    assert response.headers["Content-Range"] == "bytes 3-8/20"
+    assert response.headers["Content-Length"] == "6"
+    assert response.headers["Content-Type"] == "video/mp4"
+    assert fake_client.get_calls[-1]["offset"] == 3
+    assert fake_client.get_calls[-1]["length"] == 6
+
+    suffix = client.get(
+        "/media/ensure/video/demo.mp4",
+        headers={"Range": "bytes=-4"},
+    )
+    assert suffix.status_code == 206
+    assert suffix.data == b"ghij"
+    assert suffix.headers["Content-Range"] == "bytes 16-19/20"
+
+    invalid = client.get(
+        "/media/ensure/video/demo.mp4",
+        headers={"Range": "bytes=40-50"},
+    )
+    assert invalid.status_code == 416
+    assert invalid.headers["Content-Range"] == "bytes */20"
+
+
+def test_public_media_route_hides_storage_errors_and_rejects_unsafe_keys(
+    media_app: Flask,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    media_app.config["MINIO_BUCKET"] = "ensure"
+
+    class MissingClient(FakeMinioClient):
+        def stat_object(self, bucket, key):
+            raise RuntimeError("internal endpoint and credentials must not leak")
+
+    monkeypatch.setattr(routes, "_get_minio_client", lambda: MissingClient(b""))
+    monkeypatch.setattr(routes, "_minio_error_code", lambda exc: "NoSuchKey")
+    client = media_app.test_client()
+
+    missing = client.get("/media/ensure/picture/missing.png")
+    assert missing.status_code == 404
+    assert b"internal endpoint" not in missing.data
+
+    unsafe = client.get("/media/ensure/picture/%2E%2E/secret.png")
+    assert unsafe.status_code == 404
+
+
+def test_admin_media_upload_returns_same_origin_proxy_url(
+    media_app: Flask,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _mock_admin(monkeypatch)
+    media_app.config["MINIO_BUCKET"] = "ensure"
+    fake_client = FakeUploadMinioClient()
+    fake_session = FakeSession()
+    monkeypatch.setattr(routes, "_get_minio_client", lambda: fake_client)
+    monkeypatch.setattr(routes, "db", SimpleNamespace(session=fake_session))
+    monkeypatch.setattr(routes, "audit_admin_action", lambda *args, **kwargs: None)
+
+    image_payload = io.BytesIO()
+    Image.new("RGB", (8, 6), color=(20, 40, 60)).save(image_payload, format="PNG")
+    image_payload.seek(0)
+
+    original_query = routes.MediaAsset.__dict__.get("query")
+    type.__setattr__(routes.MediaAsset, "query", FakeQueryResult([]))
+    client = media_app.test_client()
+    csrf_token = _login_admin(client)
+    try:
+        response = client.post(
+            "/admin/api/media/upload",
+            headers={"X-CSRF-Token": csrf_token},
+            data={
+                "file": (image_payload, "test-upload.png"),
+                "source_type": "library",
+                "title": "Test upload",
+                "alt_text": "Uploaded test image",
+            },
+            content_type="multipart/form-data",
+        )
+    finally:
+        if original_query is not None:
+            type.__setattr__(routes.MediaAsset, "query", original_query)
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["ok"] is True
+    assert payload["deduped"] is False
+    assert payload["asset"]["public_url"].startswith("/media/ensure/media/library/")
+    assert "minio.lumoxuan.cn" not in payload["asset"]["public_url"]
+    assert len(fake_client.uploads) == 1
+    assert fake_client.uploads[0]["bucket"] == "ensure"
+    assert fake_client.uploads[0]["content_type"] == "image/png"
+    assert any(isinstance(obj, MediaAsset) for obj in fake_session.added)
 
 
 def test_find_media_asset_references_merges_binding_settings_and_docs(
